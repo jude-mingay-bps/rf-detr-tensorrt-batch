@@ -922,3 +922,25 @@ class TestFromCheckpointWeightInference:
         call_kwargs = mock_cls.call_args.kwargs
         assert call_kwargs["num_keypoints_per_class"] == [0, 33]
         assert call_kwargs["num_classes"] == 2
+
+
+class TestMissingModelConfigWarning:
+    """from_checkpoint warns loudly when the checkpoint carries no model_config."""
+
+    def test_warns_when_model_config_missing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr(detr_logger, "propagate", True)
+        with caplog.at_level(logging.WARNING, logger="rf-detr"):
+            _call_from_checkpoint(_dict("rf-detr-small.pth"), tmp_path / "ckpt.pth", "rfdetr.variants.RFDETRSmall")
+        assert any("no 'model_config'" in record.message for record in caplog.records)
+
+    def test_silent_when_model_config_present(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        monkeypatch.setattr(detr_logger, "propagate", True)
+        ckpt = _dict("rf-detr-small.pth")
+        ckpt["model_config"] = {"resolution": 512}
+        with caplog.at_level(logging.WARNING, logger="rf-detr"):
+            _call_from_checkpoint(ckpt, tmp_path / "ckpt.pth", "rfdetr.variants.RFDETRSmall")
+        assert not any("no 'model_config'" in record.message for record in caplog.records)

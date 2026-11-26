@@ -34,6 +34,10 @@ _PTL_COMPAT_KEYS = (
     "lr_schedulers",
 )
 
+# Architecture metadata written by BestModelCallback. ``RFDETR.from_checkpoint`` rebuilds the model from these, so a
+# stripped checkpoint that loses them silently yields a default-resolution model.
+_MODEL_CONFIG_KEYS = ("model_config", "model_config_type")
+
 
 def _raise_patch_size_mismatch(ckpt_patch_size: int, model_patch_size: int) -> None:
     """Raise a descriptive ValueError for a patch_size incompatibility.
@@ -148,7 +152,8 @@ def strip_checkpoint(
     Preserves ``model_name`` (when present) so that ``RFDETR.from_checkpoint()`` can still resolve the model class from
     the stripped file.  Also preserves ``rfdetr_version`` (when present) for provenance tracking.
 
-    Also preserves ``state_dict``, ``global_step``, ``pytorch-lightning_version``, ``loops``, ``optimizer_states``, and
+    Also preserves ``model_config`` and ``model_config_type`` (when present) so ``from_checkpoint()`` rebuilds the
+    trained architecture instead of a default-resolution model, and ``state_dict``, ``global_step``, ``pytorch-lightning_version``, ``loops``, ``optimizer_states``, and
     ``lr_schedulers`` when present so the stripped checkpoint can still be used directly with
     ``trainer.fit(ckpt_path=...)``.
 
@@ -191,6 +196,10 @@ def strip_checkpoint(
     # Preserve rfdetr_version when present for provenance tracking.
     if "rfdetr_version" in state_dict:
         new_state_dict["rfdetr_version"] = state_dict["rfdetr_version"]
+    # Preserve the architecture config so from_checkpoint() rebuilds the trained resolution and head layout.
+    for key in _MODEL_CONFIG_KEYS:
+        if key in state_dict:
+            new_state_dict[key] = state_dict[key]
     # Preserve PTL-compatible keys when present (written by BestModelCallback).
     for key in _PTL_COMPAT_KEYS:
         if key in state_dict:

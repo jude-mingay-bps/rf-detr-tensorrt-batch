@@ -738,6 +738,14 @@ class RFDETR:
                 _mc_fields = _mc_legacy
 
         saved_model_config = ckpt.get("model_config")
+        if not isinstance(saved_model_config, dict):
+            logger.warning(
+                "Checkpoint %s has no 'model_config' entry (for example it was stripped by an older version). The "
+                "model is rebuilt with the default architecture of its class, including the default resolution, which "
+                "may differ from the one it was trained at. Pass the architecture fields (such as resolution=) "
+                "explicitly if they were changed.",
+                path,
+            )
         if isinstance(saved_model_config, dict):
             for key, value in saved_model_config.items():
                 if key == "pretrain_weights":
