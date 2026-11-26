@@ -36,6 +36,7 @@ from rfdetr.models.lwdetr import build_criterion_from_config, build_model_from_c
 from rfdetr.models.weights import apply_lora, interpolate_position_embeddings, load_pretrain_weights
 from rfdetr.training.callbacks.coco_eval import _get_ema_inner_module
 from rfdetr.training.param_groups import get_param_dict
+from rfdetr.training.throughput import autocast_disabled, cast_floating_to_float32, compile_shape_count
 from rfdetr.utilities.logger import get_logger
 
 logger = get_logger()
@@ -415,14 +416,19 @@ class RFDETRModelModule(LightningModule):
 
         accelerator = str(train_config.accelerator).lower()
         uses_cuda_accelerator = accelerator in {"auto", "gpu", "cuda"}
+        allow_multi_scale_compile = bool(getattr(train_config, "compile_with_multi_scale", False))
         compile_enabled = (
-            model_config.compile and DEVICE == "cuda" and uses_cuda_accelerator and not train_config.multi_scale
+            model_config.compile
+            and DEVICE == "cuda"
+            and uses_cuda_accelerator
+            and (not train_config.multi_scale or allow_multi_scale_compile)
         )
-        if model_config.compile and train_config.multi_scale:
+        if model_config.compile and train_config.multi_scale and not allow_multi_scale_compile:
             logger.info(
                 "Disabling torch.compile: multi_scale=True causes dynamic shapes "
                 "(incompatible with XLA -- each scale = separate graph trace). "
-                "Use do_random_resize_via_padding=True on TPU to avoid recompilation overhead."
+                "Use do_random_resize_via_padding=True on TPU to avoid recompilation overhead, "
+                "or set train_config.compile_with_multi_scale=True to compile anyway."
             )
         if compile_enabled:
             # dynamic=True: one compiled graph handles all multi-scale input sizes instead
@@ -436,9 +442,25 @@ class RFDETRModelModule(LightningModule):
             # would cause PendingUnbackedSymbolNotFound (which only occurs without dynamic).
             torch._dynamo.config.suppress_errors = True
             torch._dynamo.config.capture_scalar_outputs = True
+            compile_dynamic = getattr(train_config, "compile_dynamic", True)
+            if compile_dynamic is False and train_config.multi_scale:
+                # One specialised graph per input shape: raise torch's per-frame recompile limit (default 8) above the
+                # number of distinct shapes, otherwise the shapes past the limit silently run eagerly.
+                shape_budget = compile_shape_count(model_config, train_config) * 2 + 4
+                for limit_name in ("recompile_limit", "cache_size_limit"):
+                    if hasattr(torch._dynamo.config, limit_name):
+                        setattr(
+                            torch._dynamo.config,
+                            limit_name,
+                            max(getattr(torch._dynamo.config, limit_name), shape_budget),
+                        )
             # OptimizedModule forwards attribute access to the wrapped LWDETR via
             # __getattr__ at runtime, so self.model keeps working everywhere it's used below.
-            self.model = torch.compile(self.model, dynamic=True)  # type: ignore[assignment]
+            self.model = torch.compile(  # type: ignore[assignment]
+                self.model, dynamic=compile_dynamic, mode=getattr(train_config, "compile_mode", None)
+            )
+        if getattr(train_config, "channels_last", False):
+            self.model.to(memory_format=torch.channels_last)
 
     # ------------------------------------------------------------------
     # PTL lifecycle hooks
@@ -461,6 +483,8 @@ class RFDETRModelModule(LightningModule):
             )
         if self.train_config.seed is not None:
             seed_everything(self.train_config.seed + self.global_rank, workers=True)
+        if getattr(self.train_config, "cudnn_benchmark", False):
+            torch.backends.cudnn.benchmark = True
 
     def on_train_start(self) -> None:
         """Normalize restored fused-optimizer state before the first training step.
@@ -495,6 +519,25 @@ class RFDETRModelModule(LightningModule):
                 "Normalized %d restored fused AdamW state tensors after checkpoint resume.",
                 normalized_tensors,
             )
+
+    def _apply_input_memory_format(self, samples: Any) -> None:
+        """Convert the batch images to channels-last when ``train_config.channels_last`` is on (in place)."""
+        if getattr(self.train_config, "channels_last", False) and getattr(samples, "tensors", None) is not None:
+            if samples.tensors.ndim == 4:
+                samples.tensors = samples.tensors.contiguous(memory_format=torch.channels_last)
+
+    def _run_criterion(self, outputs: Any, targets: Any, **kwargs: Any) -> Any:
+        """Call the criterion, in float32 with autocast off when ``train_config.float32_loss`` is on.
+
+        The network keeps running in bf16 autocast; only the matcher and the losses see float32 predictions, because
+        rounding to bf16 (8 significant bits) moves a box edge by up to a pixel or two in an 896 px image.
+        """
+        if not getattr(self.train_config, "float32_loss", False):
+            return self.criterion(outputs, targets, **kwargs)
+        reference = outputs.get("pred_boxes") if isinstance(outputs, dict) else None
+        device_type = reference.device.type if isinstance(reference, Tensor) else "cuda"
+        with autocast_disabled(device_type):
+            return self.criterion(cast_floating_to_float32(outputs), targets, **kwargs)
 
     def _postprocess_targets(self, outputs: dict[str, Any], targets: Any) -> list[dict[str, Tensor]]:
         """Postprocess ``outputs`` into original-image pixel coordinates.
@@ -596,12 +639,13 @@ class RFDETRModelModule(LightningModule):
         """
         samples, targets = batch
         batch_size = len(targets)
+        self._apply_input_memory_format(samples)
         outputs = self.model(samples, targets)
         if self._use_manual_optimization:
             loss_dict, raw_loss, normalizer = self._compute_train_losses(outputs, targets)
             loss_for_backward = self._scale_loss_for_accumulation(raw_loss, normalizer)
         else:
-            loss_dict = self.criterion(outputs, targets)
+            loss_dict = self._run_criterion(outputs, targets)
             loss_for_backward = None
         weight_dict = self.criterion.weight_dict
         loss: Tensor = torch.stack([loss_dict[k] * weight_dict[k] for k in loss_dict if k in weight_dict]).sum()
@@ -747,7 +791,7 @@ class RFDETRModelModule(LightningModule):
                 "your criterion subclass and implement the num_boxes parameter in forward()."
             )
         normalizer = self.criterion.num_boxes_for_targets(outputs, targets)
-        numerator_loss_dict = self.criterion(outputs, targets, num_boxes=torch.ones_like(normalizer))
+        numerator_loss_dict = self._run_criterion(outputs, targets, num_boxes=torch.ones_like(normalizer))
         # Keys in weight_dict are loss terms whose criterion implementation divides by num_boxes
         # (so passing num_boxes=1.0 yields raw numerators that we divide by normalizer here).
         # Keys outside weight_dict (e.g. "class_error", "cardinality_error") are diagnostics
@@ -1103,9 +1147,10 @@ class RFDETRModelModule(LightningModule):
             Dict with ``results`` (postprocessed predictions) and ``targets``.
         """
         samples, targets = batch
+        self._apply_input_memory_format(samples)
         outputs = self._resolve_eval_model()(samples)
         if self._should_compute_val_loss:
-            loss_dict = self.criterion(outputs, targets)
+            loss_dict = self._run_criterion(outputs, targets)
             weight_dict = self.criterion.weight_dict
             loss = sum(loss_dict[k] * weight_dict[k] for k in loss_dict if k in weight_dict)
             self._log_val_loss_metrics(loss, loss_dict, batch_size=len(targets))
@@ -1228,7 +1273,10 @@ class RFDETRModelModule(LightningModule):
         # original module's named_parameters() — compiled wrapper can cause
         # name-prefix mismatches that put the same tensor in multiple groups.
         model_for_params = getattr(self.model, "_orig_mod", self.model)
-        param_dicts = get_param_dict(ns, model_for_params)
+        if getattr(tc, "exclude_norm_bias_from_weight_decay", False):
+            param_dicts = get_param_dict(ns, model_for_params, exclude_norm_bias_from_weight_decay=True)
+        else:
+            param_dicts = get_param_dict(ns, model_for_params)
         param_dicts = [param_group for param_group in param_dicts if param_group["params"].requires_grad]
 
         optimizer_cfg = tc.optimizer
