@@ -30,6 +30,7 @@ from rfdetr.config import (
     _is_managed_scheduler_name,
     _resolve_native_optimizer,
 )
+from rfdetr.datasets.canvas import clip_boxes_to_original, compute_multi_scale_shapes, eval_target_sizes
 from rfdetr.datasets.coco import compute_multi_scale_scales
 from rfdetr.models.lwdetr import build_criterion_from_config, build_model_from_config
 from rfdetr.models.weights import apply_lora, interpolate_position_embeddings, load_pretrain_weights
@@ -495,6 +496,18 @@ class RFDETRModelModule(LightningModule):
                 normalized_tensors,
             )
 
+    def _postprocess_targets(self, outputs: dict[str, Any], targets: Any) -> list[dict[str, Tensor]]:
+        """Postprocess ``outputs`` into original-image pixel coordinates.
+
+        Canvas targets map canvas-normalised boxes back with the canvas size and fit scale, then clip them to the
+        original image; other targets use ``orig_size`` exactly as before.
+        """
+        results: list[dict[str, Tensor]] = self.postprocess(outputs, eval_target_sizes(targets))
+        if len(targets) > 0 and "fit_scale" in targets[0]:
+            for result, target in zip(results, targets):
+                result["boxes"] = clip_boxes_to_original(result["boxes"], target["orig_size"])
+        return results
+
     def on_train_batch_start(self, batch: tuple[Any, Any], batch_idx: int) -> None:
         """Apply optional multi-scale resize to the incoming batch.
 
@@ -509,12 +522,19 @@ class RFDETRModelModule(LightningModule):
         mc = self.model_config
 
         if tc.multi_scale and not tc.do_random_resize_via_padding:
-            samples, _ = batch
-            scales = compute_multi_scale_scales(mc.resolution, tc.expanded_scales, mc.patch_size, mc.num_windows)
+            samples, targets = batch
+            if tc.canvas_shapes is not None:
+                # One canvas per batch: pick a (height, width) from that canvas's multi-scale shapes.
+                canvas = tc.canvas_shapes[int(targets[0]["canvas_index"].item())]
+                sizes: list[Any] = list(
+                    compute_multi_scale_shapes(canvas, tc.expanded_scales, mc.patch_size, mc.num_windows)
+                )
+            else:
+                sizes = compute_multi_scale_scales(mc.resolution, tc.expanded_scales, mc.patch_size, mc.num_windows)
             step = self.trainer.global_step
             # Use a step-local generator so the scale choice is deterministic and DDP-consistent
             # without reseeding the process-global RNG on every batch.
-            scale = random.Random(step).choice(scales)
+            scale = random.Random(step).choice(sizes)
             with torch.no_grad():
                 samples.tensors = F.interpolate(samples.tensors, size=scale, mode="bilinear", align_corners=False)
                 samples.mask = (
@@ -627,7 +647,6 @@ class RFDETRModelModule(LightningModule):
                 self._step_optimizer(optimizer)
         if self.train_config.compute_train_metrics:
             with torch.no_grad():
-                orig_sizes = torch.stack([t["orig_size"] for t in targets])
                 # Slice to group-0 queries only — mirrors the eval-mode path in
                 # lwdetr.py that trims refpoint_embed to [:num_queries]. Without
                 # this, training mode emits group_detr×num_queries queries (e.g.
@@ -642,7 +661,7 @@ class RFDETRModelModule(LightningModule):
                     if k in ("pred_logits", "pred_boxes", "pred_masks", "pred_keypoints", "pred_depth")
                     and isinstance(v, Tensor)
                 }
-                results = self.postprocess(inference_outputs, orig_sizes)
+                results = self._postprocess_targets(inference_outputs, targets)
             return {
                 "loss": loss_for_return.detach() if self._use_manual_optimization else loss_for_return,
                 "results": self._detach_results(results),
@@ -1091,8 +1110,7 @@ class RFDETRModelModule(LightningModule):
             loss = sum(loss_dict[k] * weight_dict[k] for k in loss_dict if k in weight_dict)
             self._log_val_loss_metrics(loss, loss_dict, batch_size=len(targets))
 
-        orig_sizes = torch.stack([t["orig_size"] for t in targets])
-        results = self.postprocess(outputs, orig_sizes)
+        results = self._postprocess_targets(outputs, targets)
         return {"results": results, "targets": targets}
 
     @property
@@ -1419,8 +1437,7 @@ class RFDETRModelModule(LightningModule):
             loss = sum(loss_dict[k] * weight_dict[k] for k in loss_dict if k in weight_dict)
             self.log("test/loss", loss, sync_dist=True, batch_size=len(targets))
 
-        orig_sizes = torch.stack([t["orig_size"] for t in targets])
-        results = self.postprocess(outputs, orig_sizes)
+        results = self._postprocess_targets(outputs, targets)
         return {"results": results, "targets": targets}
 
     def predict_step(self, batch: tuple[Any, Any], batch_idx: int, dataloader_idx: int = 0) -> Any:
@@ -1437,8 +1454,7 @@ class RFDETRModelModule(LightningModule):
         samples, targets = batch
         with torch.no_grad():
             outputs = self.model(samples)
-        orig_sizes = torch.stack([t["orig_size"] for t in targets])
-        return self.postprocess(outputs, orig_sizes)
+        return self._postprocess_targets(outputs, targets)
 
     def on_load_checkpoint(self, checkpoint: dict[str, Any]) -> None:
         """Auto-detect legacy formats and reconcile PE shapes at checkpoint load time.

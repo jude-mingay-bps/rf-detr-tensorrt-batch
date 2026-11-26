@@ -23,6 +23,7 @@ from pytorch_lightning import Callback
 from torch import Tensor
 
 from rfdetr.datasets import get_coco_api_from_dataset
+from rfdetr.datasets.canvas import clip_boxes_to_original, eval_target_sizes
 from rfdetr.evaluation.f1_sweep import sweep_confidence_thresholds
 from rfdetr.evaluation.keypoint_oks import (
     DEFAULT_KEYPOINT_MAX_DETS,
@@ -498,12 +499,17 @@ class COCOEvalCallback(Callback):
         # pass would be pure duplicate compute (#416) — the ~3-3.5%-of-epoch saving PR12 claims.
         if self._eval_base_model and ema_cb is not None and ema_inner is not None and self.map_metric_ema is not None:
             samples, _ = batch
-            orig_sizes = torch.stack([t["orig_size"] for t in outputs["targets"]]).to(pl_module.device)
+            orig_sizes = eval_target_sizes(outputs["targets"]).to(pl_module.device)
             ema_underlying = ema_inner.model
             with torch.no_grad():
                 ema_underlying.eval()  # AveragedModel deepcopy is not managed by PTL
                 ema_outputs = ema_underlying(samples)
                 ema_results = pl_module.postprocess(ema_outputs, orig_sizes)
+                if outputs["targets"] and "fit_scale" in outputs["targets"][0]:
+                    for result, target in zip(ema_results, outputs["targets"]):
+                        result["boxes"] = clip_boxes_to_original(
+                            result["boxes"], target["orig_size"].to(result["boxes"].device)
+                        )
             ema_preds = self._convert_preds(ema_results)
             # Outside segmentation the conversion has no prediction-dependent input, so redoing it here would
             # recompute the same boxes and repeat the same orig_size host transfer for every validation batch.
@@ -1396,11 +1402,14 @@ class COCOEvalCallback(Callback):
         out = []
         # Stack every target's orig_size into one device-to-host synchronization instead of
         # one per target inside the loop (same fix as PostProcess._postprocess_masks).
-        orig_sizes_list = torch.stack([t["orig_size"] for t in targets]).tolist() if targets else []
+        # Canvas targets (``fit_scale`` present) map with canvas size / fit scale, clipped to the original image.
+        orig_sizes_list = eval_target_sizes(targets).tolist() if targets else []
         for index, t in enumerate(targets):
             h, w = orig_sizes_list[index]
             scale = t["boxes"].new_tensor([w, h, w, h])
             boxes = box_cxcywh_to_xyxy(t["boxes"]) * scale
+            if "fit_scale" in t:
+                boxes = clip_boxes_to_original(boxes, t["orig_size"])
             entry: dict[str, Tensor] = {"boxes": boxes, "labels": t["labels"]}
             if "masks" in t:
                 masks = t["masks"].bool()

@@ -8,7 +8,8 @@
 Probe assumptions (worst-case so training does not OOM):
 - Resolution: When multi_scale is True we use the maximum of the multi-scale
   augmentation scales (same as compute_multi_scale_scales). Otherwise we use model resolution. This ensures the step
-  uses the max resolution seen in training.
+  uses the max resolution seen in training. With canvas_shapes the probe uses the largest-area (height, width) over
+  all canvases and their multi-scale shapes.
 - Targets: Memory grows with number of targets per image. We use
   auto_batch_max_targets_per_image (config) to synthesize that many targets per image so the probe reflects worst-case
   matcher and loss memory.
@@ -31,6 +32,7 @@ from typing import Any, cast
 import torch
 
 from rfdetr.config import ModelConfig, TrainConfig
+from rfdetr.datasets.canvas import compute_multi_scale_shapes, validate_canvas_config
 from rfdetr.datasets.coco import compute_multi_scale_scales
 from rfdetr.models import build_criterion_from_config
 from rfdetr.training.module_model import _is_builtin_fused_adamw
@@ -64,7 +66,7 @@ def _is_cuda_oom(exc: BaseException) -> bool:
 
 def _make_synthetic_batch(
     micro_batch_size: int,
-    resolution: int,
+    resolution: int | tuple[int, int],
     device: torch.device,
     num_classes: int,
     segmentation_head: bool = False,
@@ -76,8 +78,9 @@ def _make_synthetic_batch(
     Uses max_targets_per_image targets per image so memory reflects worst-case matcher and loss. When segmentation_head
     is True, each target dict includes "masks" of shape (max_targets_per_image, resolution, resolution).
     """
-    tensors = torch.randn(micro_batch_size, num_channels, resolution, resolution, device=device)
-    mask = torch.zeros(micro_batch_size, resolution, resolution, dtype=torch.bool, device=device)
+    height, width = (resolution, resolution) if isinstance(resolution, int) else resolution
+    tensors = torch.randn(micro_batch_size, num_channels, height, width, device=device)
+    mask = torch.zeros(micro_batch_size, height, width, dtype=torch.bool, device=device)
     samples = NestedTensor(tensors, mask)
 
     max_label = max(0, num_classes - 1)
@@ -93,13 +96,13 @@ def _make_synthetic_batch(
             "boxes": boxes,
             "labels": labels,
             "image_id": torch.tensor(idx, dtype=torch.int64, device=device),
-            "orig_size": torch.tensor([resolution, resolution], dtype=torch.int64, device=device),
-            "size": torch.tensor([resolution, resolution], dtype=torch.int64, device=device),
+            "orig_size": torch.tensor([height, width], dtype=torch.int64, device=device),
+            "size": torch.tensor([height, width], dtype=torch.int64, device=device),
             "iscrowd": iscrowd,
             "area": area,
         }
         if segmentation_head:
-            t["masks"] = torch.zeros(n, resolution, resolution, dtype=torch.bool, device=device)
+            t["masks"] = torch.zeros(n, height, width, dtype=torch.bool, device=device)
         targets.append(t)
     return samples, targets
 
@@ -210,7 +213,7 @@ def _probe_step(
     model: torch.nn.Module,
     criterion: torch.nn.Module,
     micro_batch_size: int,
-    resolution: int,
+    resolution: int | tuple[int, int],
     device: torch.device,
     num_classes: int,
     amp: bool,
@@ -243,7 +246,7 @@ def _probe_step(
         model: The model to probe; already in train mode, and left untouched apart from its gradients.
         criterion: The loss criterion (must match model output and target format).
         micro_batch_size: Per-device batch size to attempt in this single step.
-        resolution: Input spatial size (square) for the synthetic images.
+        resolution: Input spatial size for the synthetic images: a square side or a ``(height, width)`` pair.
         device: CUDA device the synthetic batch is allocated on.
         num_classes: Number of classes, used to pick synthetic target labels.
         amp: Whether to run the forward under autocast.
@@ -331,7 +334,7 @@ def _probe_step(
 def probe_max_micro_batch(
     model: torch.nn.Module,
     criterion: torch.nn.Module,
-    resolution: int,
+    resolution: int | tuple[int, int],
     device: torch.device,
     num_classes: int,
     amp: bool,
@@ -361,7 +364,7 @@ def probe_max_micro_batch(
     Args:
         model: The model to probe (will be set to train mode).
         criterion: The loss criterion (must match model output and target format).
-        resolution: Input spatial size (square).
+        resolution: Input spatial size: a square side or a ``(height, width)`` pair.
         device: CUDA device to run on.
         num_classes: Number of classes (for synthetic targets).
         amp: Whether to use autocast for the forward.
@@ -541,6 +544,34 @@ def recommend_grad_accum_steps(safe_micro_batch: int, target_effective_batch: in
     return max(1, math.ceil(target_effective_batch / safe_micro_batch))
 
 
+def probe_shape(model_config: ModelConfig, train_config: TrainConfig) -> int | tuple[int, int]:
+    """Return the worst-case (largest area) input shape the training run can produce.
+
+    Square training returns the largest multi-scale side (or the model resolution). Canvas training returns the largest-
+    area ``(height, width)`` over all canvases and, with multi-scale, all their multi-scale shapes.
+    """
+    multi_scale = getattr(train_config, "multi_scale", False)
+    do_random_resize = getattr(train_config, "do_random_resize_via_padding", False)
+    expanded_scales = getattr(train_config, "expanded_scales", True)
+    patch_size = getattr(model_config, "patch_size", 14)
+    num_windows = getattr(model_config, "num_windows", 4)
+    canvases = getattr(train_config, "canvas_shapes", None)
+    if canvases:
+        shapes = [tuple(c) for c in canvases]
+        if multi_scale and not do_random_resize:
+            shapes += [
+                s
+                for c in canvases
+                for s in compute_multi_scale_shapes(tuple(c), expanded_scales, patch_size, num_windows)
+            ]
+        return max(shapes, key=lambda s: s[0] * s[1])
+    if multi_scale and not do_random_resize:
+        # Use max multi-scale resolution when multi_scale is True so probe reflects worst-case.
+        scales = compute_multi_scale_scales(model_config.resolution, expanded_scales, patch_size, num_windows)
+        return max(scales) if scales else model_config.resolution
+    return model_config.resolution
+
+
 def resolve_auto_batch_config(
     model_context: Any,
     model_config: ModelConfig,
@@ -577,26 +608,12 @@ def resolve_auto_batch_config(
     Raises:
         RuntimeError: If CUDA is not available or model_context.device is not CUDA.
     """
+    validate_canvas_config(model_config, train_config)
     device = model_context.device
     if not torch.cuda.is_available() or device.type != "cuda":
         raise RuntimeError("batch_size='auto' requires a CUDA device for probing in v1.")
 
-    # Use max multi-scale resolution when multi_scale is True so probe reflects worst-case.
-    multi_scale = getattr(train_config, "multi_scale", False)
-    do_random_resize = getattr(train_config, "do_random_resize_via_padding", False)
-    if multi_scale and not do_random_resize:
-        expanded_scales = getattr(train_config, "expanded_scales", True)
-        patch_size = getattr(model_config, "patch_size", 14)
-        num_windows = getattr(model_config, "num_windows", 4)
-        scales = compute_multi_scale_scales(
-            model_config.resolution,
-            expanded_scales,
-            patch_size,
-            num_windows,
-        )
-        probe_resolution = max(scales) if scales else model_config.resolution
-    else:
-        probe_resolution = model_config.resolution
+    probe_resolution = probe_shape(model_config, train_config)
 
     max_targets_per_image = getattr(train_config, "auto_batch_max_targets_per_image", 100)
 

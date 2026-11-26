@@ -30,8 +30,10 @@ from rfdetr.datasets._keypoint_schema import (
 )
 from rfdetr.datasets._torchvision import Compose
 from rfdetr.datasets.coco import (
+    make_canvas_transforms,
     make_coco_transforms,
     make_coco_transforms_square_div_64,
+    require_canvas_backend,
 )
 from rfdetr.datasets.kornia_transforms import is_gpu_postprocess, resolve_backend_for_build
 from rfdetr.utilities.logger import get_logger
@@ -1065,6 +1067,9 @@ def build_roboflow_from_yolo(image_set: str, args: Any, resolution: int) -> Yolo
     keypoint_flip_pairs = resolve_keypoint_flip_pairs(args, include_keypoints=include_keypoints)
     resolved_augmentation_backend = resolve_backend_for_build(getattr(args, "augmentation_backend", "cpu"))
     gpu_postprocess = is_gpu_postprocess(resolved_augmentation_backend)
+    canvas_shapes = getattr(args, "canvas_shapes", None)
+    if canvas_shapes:
+        require_canvas_backend(image_set, resolved_augmentation_backend)
 
     if include_keypoints:
         try:
@@ -1074,7 +1079,27 @@ def build_roboflow_from_yolo(image_set: str, args: Any, resolution: int) -> Yolo
                 "YOLO keypoint training requires an Ultralytics pose data.yaml/data.yml with valid kpt_shape metadata."
             ) from exc
 
-    if square_resize_div_64:
+    if canvas_shapes:
+        dataset = YoloDetection(
+            img_folder=str(img_folder),
+            lb_folder=str(lb_folder),
+            data_file=str(data_file),
+            transforms=make_canvas_transforms(
+                image_set,
+                canvas_shapes,
+                multi_scale=multi_scale,
+                expanded_scales=expanded_scales,
+                patch_size=patch_size,
+                num_windows=num_windows,
+                aug_config=aug_config,
+                scale_jitter=scale_jitter,
+                keypoint_flip_pairs=keypoint_flip_pairs,
+            ),
+            include_masks=include_masks,
+            include_keypoints=include_keypoints,
+            num_keypoints_per_class=num_keypoints_per_class,
+        )
+    elif square_resize_div_64:
         dataset = YoloDetection(
             img_folder=str(img_folder),
             lb_folder=str(lb_folder),

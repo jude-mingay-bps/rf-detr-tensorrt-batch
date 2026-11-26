@@ -1170,6 +1170,9 @@ class TrainConfig(BaseConfig):
     eval_masks_head_resolution: bool = False
     aug_config: Optional[Dict[str, Any]] = None
     scale_jitter: bool = True
+    # Rectangular ("canvas") training: (height, width) pairs. ``None`` keeps square training. Every side must be
+    # divisible by ``patch_size * num_windows`` (checked against the model config when the data module is built).
+    canvas_shapes: list[tuple[int, int]] | None = None
     augmentation_backend: AugmentationBackend | Literal["cpu", "auto"] = "cpu"
     save_dataset_grids: bool = False
 
@@ -1404,6 +1407,31 @@ class TrainConfig(BaseConfig):
         if "." not in optimizer:
             _resolve_native_optimizer(optimizer)
         return optimizer
+
+    @model_validator(mode="after")
+    def validate_canvas_shapes(self) -> "TrainConfig":
+        """Reject empty or non-positive ``canvas_shapes`` and combinations canvas training does not support."""
+        if self.canvas_shapes is None:
+            return self
+        if len(self.canvas_shapes) == 0:
+            raise ValueError("canvas_shapes needs at least one (height, width) pair.")
+        for pair in self.canvas_shapes:
+            if min(pair) <= 0:
+                raise ValueError(f"canvas_shapes sides must be positive, got {pair!r}.")
+        if self.do_random_resize_via_padding:
+            raise ValueError("canvas_shapes does not support do_random_resize_via_padding=True.")
+        backend = self.augmentation_backend
+        if backend in (AugmentationBackend.KORNIA, AugmentationBackend.TV, "kornia", "torchvision"):
+            raise ValueError(
+                f"canvas_shapes requires the Albumentations augmentation backend, got augmentation_backend={backend!r}."
+            )
+        multi_device = self.devices not in (1, "1") or self.num_nodes != 1
+        if multi_device or self.strategy.lower().startswith(("ddp", "fsdp", "deepspeed")):
+            raise ValueError(
+                "canvas_shapes supports a single device only; set devices=1, num_nodes=1 and a "
+                "non-distributed strategy."
+            )
+        return self
 
     @model_validator(mode="after")
     def validate_eval_ema_only(self) -> "TrainConfig":

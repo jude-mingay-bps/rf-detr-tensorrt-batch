@@ -20,6 +20,7 @@ Mostly copy-paste from https://github.com/pytorch/vision/blob/13b35ff/references
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -42,6 +43,13 @@ from rfdetr.datasets._torchvision import (
     Resize,
 )
 from rfdetr.datasets.aug_configs import AUG_CONFIG
+from rfdetr.datasets.canvas import (
+    CROP_MIN_AREA_FRACTION,
+    CanvasRandomCrop,
+    FitToCanvas,
+    canvas_fit_shapes,
+    compute_multi_scale_shapes,
+)
 from rfdetr.datasets.kornia_transforms import is_gpu_postprocess, resolve_backend_for_build
 from rfdetr.datasets.transforms import AlbumentationsWrapper, Normalize
 from rfdetr.utilities.logger import get_logger
@@ -301,6 +309,7 @@ def draft_size_for_transforms(
     num_windows: int = 4,
     scale_jitter: bool = False,
     include_masks: bool = False,
+    canvas_shapes: list[tuple[int, int]] | None = None,
 ) -> int | None:
     """Return the source extent below which the transform pipeline starts losing detail.
 
@@ -324,6 +333,9 @@ def draft_size_for_transforms(
         num_windows: Window count used to derive multi-scale candidates.
         scale_jitter: Whether the training crop branch can resize the short side to 600 pixels.
         include_masks: Whether the dataset decodes segmentation masks.
+        canvas_shapes: Canvas ``(height, width)`` pairs of rectangular training. The result then covers the longest side
+            of every fitted shape (all multi-scale shapes when ``multi_scale``), with headroom for the scale-jitter
+            crop, so the decoder never reduces an image below what a canvas needs.
 
     Returns:
         Minimum extent, in pixels, that a decoded image must retain on both axes, or ``None`` to decode at full size.
@@ -340,6 +352,16 @@ def draft_size_for_transforms(
     """
     if image_set != "train" or include_masks:
         return None
+    if canvas_shapes:
+        sides = [max(c) for c in canvas_shapes]
+        if multi_scale:
+            sides += [
+                max(shape)
+                for canvas in canvas_shapes
+                for shape in compute_multi_scale_shapes(canvas, expanded_scales, patch_size, num_windows)
+            ]
+        needed = max(sides)
+        return math.ceil(needed / math.sqrt(CROP_MIN_AREA_FRACTION)) if scale_jitter else needed
     direct_branch_size = (
         max(compute_multi_scale_scales(resolution, expanded_scales, patch_size, num_windows))
         if multi_scale
@@ -1304,6 +1326,83 @@ def make_coco_transforms_square_div_64(
     )
 
 
+def make_canvas_transforms(
+    image_set: str,
+    canvas_shapes: list[tuple[int, int]],
+    *,
+    multi_scale: bool,
+    expanded_scales: bool,
+    patch_size: int,
+    num_windows: int,
+    aug_config: dict[str, dict[str, Any]] | None = None,
+    scale_jitter: bool = True,
+    keypoint_flip_pairs: list[int] | None = None,
+) -> Compose:
+    """Build the rectangular ("canvas") transform pipeline for a dataset split.
+
+    Training runs :class:`CanvasRandomCrop` (the scale-jitter branch, 50% when ``scale_jitter``), the Albumentations
+    augmentations, then :class:`FitToCanvas` as the last geometric step, then tensor conversion and normalisation
+    (boxes end up normalised by the fitted-to shape). Evaluation splits only fit and normalise. With ``multi_scale`` the
+    training fit targets the largest multi-scale shape of the image's canvas; the per-step downsize happens in
+    ``RFDETRModelModule.on_train_batch_start``.
+
+    Args:
+        image_set: ``"train"``, ``"val"``, ``"test"`` or ``"val_speed"``.
+        canvas_shapes: Canvas ``(height, width)`` pairs.
+        multi_scale: Whether multi-scale training is on.
+        expanded_scales: Passed to :func:`compute_multi_scale_shapes`.
+        patch_size: Model patch size.
+        num_windows: Window count.
+        aug_config: Albumentations augmentation config; ``None`` uses ``AUG_CONFIG``, ``{}`` disables augmentation.
+        scale_jitter: Enables the canvas-aspect crop branch.
+        keypoint_flip_pairs: Forwarded to the augmentation builder.
+
+    Returns:
+        The composed transform.
+
+    Raises:
+        ValueError: If ``image_set`` is unknown.
+    """
+    if image_set not in ("train", "val", "test", "val_speed"):
+        raise ValueError(f"unknown {image_set}")
+    to_image = ToImage()
+    to_float = ToDtype(torch.float32, scale=True)
+    normalize = Normalize()
+    if image_set != "train":
+        return Compose([FitToCanvas(canvas_shapes), to_image, to_float, normalize])
+    fit_shapes = canvas_fit_shapes(
+        canvas_shapes,
+        multi_scale=multi_scale,
+        expanded_scales=expanded_scales,
+        patch_size=patch_size,
+        num_windows=num_windows,
+    )
+    logger.info(f"Using canvas training with canvases {canvas_shapes} (fit shapes {fit_shapes})")
+    aug_wrappers = AlbumentationsWrapper.from_config(
+        aug_config if aug_config is not None else AUG_CONFIG,
+        keypoint_flip_pairs=keypoint_flip_pairs,
+    )
+    return Compose(
+        [
+            CanvasRandomCrop(canvas_shapes, probability=0.5 if scale_jitter else 0.0),
+            *aug_wrappers,
+            FitToCanvas(canvas_shapes, fit_shapes),
+            to_image,
+            to_float,
+            normalize,
+        ]
+    )
+
+
+def require_canvas_backend(image_set: str, backend: AugmentationBackend) -> None:
+    """Raise unless the resolved training backend is Albumentations (the only one canvas training supports)."""
+    if image_set == "train" and backend != AugmentationBackend.ALBU:
+        raise ValueError(
+            f"canvas_shapes requires the Albumentations augmentation backend, but it resolved to {backend!r}. "
+            "Install 'rfdetr[augment]' and do not pin augmentation_backend to torchvision or kornia."
+        )
+
+
 def build_coco(image_set: str, args: Any, resolution: int) -> CocoDetection:
     root = Path(getattr(args, "dataset_dir", None) or args.coco_path)
     if not root.exists():
@@ -1342,6 +1441,9 @@ def build_coco(image_set: str, args: Any, resolution: int) -> CocoDetection:
             "unavailable; disabling GPU postprocess transforms and retaining CPU normalization."
         )
     gpu_postprocess = is_gpu_postprocess(resolved_augmentation_backend)
+    canvas_shapes = getattr(args, "canvas_shapes", None)
+    if canvas_shapes:
+        require_canvas_backend(image_set, resolved_augmentation_backend)
     draft_size = draft_size_for_transforms(
         image_set,
         resolution,
@@ -1351,9 +1453,33 @@ def build_coco(image_set: str, args: Any, resolution: int) -> CocoDetection:
         num_windows=args.num_windows,
         scale_jitter=scale_jitter,
         include_masks=include_masks,
+        canvas_shapes=canvas_shapes,
     )
 
-    if square_resize_div_64:
+    if canvas_shapes:
+        logger.info(f"Building COCO {image_set} dataset with canvases {canvas_shapes}")
+        dataset = CocoDetection(
+            img_folder,
+            ann_file,
+            transforms=make_canvas_transforms(
+                image_set,
+                canvas_shapes,
+                multi_scale=args.multi_scale,
+                expanded_scales=args.expanded_scales,
+                patch_size=args.patch_size,
+                num_windows=args.num_windows,
+                aug_config=aug_config,
+                scale_jitter=scale_jitter,
+                keypoint_flip_pairs=keypoint_flip_pairs,
+            ),
+            include_masks=include_masks,
+            include_depth=include_depth,
+            include_keypoints=include_keypoints,
+            num_keypoints_per_class=num_keypoints_per_class,
+            remap_category_ids=include_keypoints,
+            draft_size=draft_size,
+        )
+    elif square_resize_div_64:
         logger.info(f"Building COCO {image_set} dataset with square resize at resolution {resolution}")
         dataset = CocoDetection(
             img_folder,
@@ -1450,6 +1576,9 @@ def build_roboflow_from_coco(image_set: str, args: Any, resolution: int) -> Coco
     scale_jitter = getattr(args, "scale_jitter", True)
     resolved_augmentation_backend = resolve_backend_for_build(getattr(args, "augmentation_backend", "cpu"))
     gpu_postprocess = is_gpu_postprocess(resolved_augmentation_backend)
+    canvas_shapes = getattr(args, "canvas_shapes", None)
+    if canvas_shapes:
+        require_canvas_backend(image_set, resolved_augmentation_backend)
     # Label indices come from the train split alone: deriving them per split makes a category that is annotated in
     # train but not in valid shift every later label index of that split. The keypoint path maps categories onto
     # schema slots instead of annotation coverage, so it keeps its own derivation.
@@ -1463,9 +1592,34 @@ def build_roboflow_from_coco(image_set: str, args: Any, resolution: int) -> Coco
         num_windows=num_windows,
         scale_jitter=scale_jitter,
         include_masks=include_masks,
+        canvas_shapes=canvas_shapes,
     )
 
-    if square_resize_div_64:
+    if canvas_shapes:
+        logger.info(f"Building Roboflow {image_set} dataset with canvases {canvas_shapes}")
+        dataset = CocoDetection(
+            img_folder,
+            ann_file,
+            transforms=make_canvas_transforms(
+                image_set,
+                canvas_shapes,
+                multi_scale=multi_scale,
+                expanded_scales=expanded_scales,
+                patch_size=patch_size,
+                num_windows=num_windows,
+                aug_config=aug_config,
+                scale_jitter=scale_jitter,
+                keypoint_flip_pairs=keypoint_flip_pairs,
+            ),
+            include_masks=include_masks,
+            include_depth=include_depth,
+            include_keypoints=include_keypoints,
+            num_keypoints_per_class=num_keypoints_per_class,
+            remap_category_ids=True,
+            cat2label=cat2label,
+            draft_size=draft_size,
+        )
+    elif square_resize_div_64:
         logger.info(f"Building Roboflow {image_set} dataset with square resize at resolution {resolution}")
         dataset = CocoDetection(
             img_folder,

@@ -224,6 +224,10 @@ uv run twine check --strict dist/*
 - Custom non-empty `aug_config` values on the CPU path use Albumentations and require `rfdetr[augment]`.
 - `augmentation_backend="auto"` resolves to Kornia when CUDA and Kornia are available, falling back to CPU otherwise; `augmentation_backend="gpu"` pins Kornia and requires `rfdetr[augment]`.
 
+**Rectangular ("canvas") training:**
+
+- `TrainConfig.canvas_shapes` (`None` = square training, unchanged). Logic lives in `src/rfdetr/datasets/canvas.py` (`fit_scale`, `FitToCanvas`, `CanvasRandomCrop`, `CanvasBatchSampler`, `eval_target_sizes`); the pipeline is `make_canvas_transforms` in `datasets/coco.py`. Canvas targets carry `size` (fitted shape), `fit_scale` and `canvas_index`; evaluation must map boxes back with `eval_target_sizes` + `clip_boxes_to_original`, never a plain multiply by `orig_size`. Albumentations backend, single device, detection only.
+
 **Model Architecture:**
 
 - RFDETR wrappers: `self.model` is the model context returned by `get_model()`

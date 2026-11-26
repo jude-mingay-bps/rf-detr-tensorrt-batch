@@ -19,6 +19,7 @@ from rfdetr._namespace import _namespace_from_configs
 from rfdetr.config import AugmentationBackend, ModelConfig, TrainConfig
 from rfdetr.datasets import build_dataset
 from rfdetr.datasets.aug_configs import AUG_CONFIG
+from rfdetr.datasets.canvas import CanvasBatchSampler, dataset_image_sizes, route_canvas, validate_canvas_config
 from rfdetr.datasets.yolo import YoloSplitUnavailableError
 from rfdetr.utilities.box_ops import box_xyxy_to_cxcywh
 from rfdetr.utilities.logger import get_logger
@@ -151,6 +152,7 @@ class RFDETRDataModule(LightningDataModule):
                 f"{block_size} from patch_size={model_config.patch_size} "
                 f"and num_windows={model_config.num_windows}."
             )
+        validate_canvas_config(model_config, train_config)
         self._collate_fn = make_collate_fn(
             block_size=block_size,
             pack=train_config.pack_targets,
@@ -248,6 +250,11 @@ class RFDETRDataModule(LightningDataModule):
                 # vs. torchvision), so forward the simplified sentinel -- not e.g. the specific
                 # TV/ALBU pick -- to stay consistent with the gpu_postprocess flag they compute.
                 ns.augmentation_backend = "kornia" if is_gpu_postprocess(resolved) else "cpu"
+            if self.train_config.canvas_shapes is not None and resolved != AugmentationBackend.ALBU:
+                raise ValueError(
+                    f"canvas_shapes requires the Albumentations augmentation backend, but augmentation_backend="
+                    f"{requested_backend!r} resolved to {resolved!r}. Install 'rfdetr[augment]' or pick another setup."
+                )
             # ALBU forces Albumentations even when aug_config is None
             if resolved == AugmentationBackend.ALBU and ns.aug_config is None:
                 ns.aug_config = AUG_CONFIG
@@ -371,6 +378,19 @@ class RFDETRDataModule(LightningDataModule):
         effective_batch_size = batch_size * self.train_config.grad_accum_steps
         num_workers = self._num_workers
 
+        if self.train_config.canvas_shapes is not None:
+            # Same guarantees as the square path: full batches, whole accumulation windows and at least
+            # ``_MIN_TRAIN_BATCHES`` optimizer steps per epoch, all per canvas group.
+            accum = self.train_config.grad_accum_steps
+            return self._canvas_dataloader(
+                dataset,
+                batch_size,
+                shuffle=True,
+                pad_partial=True,
+                batch_multiple=accum,
+                min_batches=_MIN_TRAIN_BATCHES * accum,
+            )
+
         dataset_length = len(dataset)  # type: ignore[arg-type]
         if dataset_length < effective_batch_size * _MIN_TRAIN_BATCHES:
             logger.info(
@@ -415,6 +435,43 @@ class RFDETRDataModule(LightningDataModule):
             worker_init_fn=_worker_init_fn,
         )
 
+    def _canvas_dataloader(
+        self,
+        dataset: torch.utils.data.Dataset[Any],
+        batch_size: int,
+        *,
+        shuffle: bool,
+        pad_partial: bool = False,
+        batch_multiple: int = 1,
+        min_batches: int = 0,
+    ) -> DataLoader[Any]:
+        """Build a loader whose batches each hold a single canvas (see :class:`CanvasBatchSampler`).
+
+        Images are grouped by the canvas their COCO-index size routes to. Single-device only, so no distributed sampler
+        is needed.
+        """
+        canvases = self.train_config.canvas_shapes
+        assert canvases is not None
+        groups = [route_canvas(size, canvases) for size in dataset_image_sizes(dataset)]
+        batch_sampler = CanvasBatchSampler(
+            groups,
+            batch_size,
+            shuffle=shuffle,
+            pad_partial=pad_partial,
+            batch_multiple=batch_multiple,
+            min_batches=min_batches,
+        )
+        return DataLoader(
+            dataset,
+            batch_sampler=batch_sampler,
+            collate_fn=self._collate_fn,
+            num_workers=self._num_workers,
+            pin_memory=self._pin_memory,
+            persistent_workers=self._persistent_workers,
+            prefetch_factor=self._prefetch_factor,
+            worker_init_fn=_worker_init_fn,
+        )
+
     def val_dataloader(self) -> DataLoader[Any]:
         """Return the validation DataLoader.
 
@@ -423,6 +480,8 @@ class RFDETRDataModule(LightningDataModule):
             (the default), its collated batches contain ``PackedTargets`` for losslessly packable target batches.
         """
         dataset = self._require_dataset(self._dataset_val, "validate")
+        if self.train_config.canvas_shapes is not None:
+            return self._canvas_dataloader(dataset, self._resolve_eval_batch_size(), shuffle=False)
         return DataLoader(
             dataset,
             batch_size=self._resolve_eval_batch_size(),
@@ -444,6 +503,8 @@ class RFDETRDataModule(LightningDataModule):
             default), its collated batches contain ``PackedTargets`` for losslessly packable target batches.
         """
         dataset = self._require_dataset(self._dataset_test, "test")
+        if self.train_config.canvas_shapes is not None:
+            return self._canvas_dataloader(dataset, self._resolve_eval_batch_size(), shuffle=False)
         return DataLoader(
             dataset,
             batch_size=self._resolve_eval_batch_size(),
@@ -465,6 +526,8 @@ class RFDETRDataModule(LightningDataModule):
             (the default), its collated batches contain ``PackedTargets`` for losslessly packable target batches.
         """
         dataset = self._require_dataset(self._dataset_val, "predict")
+        if self.train_config.canvas_shapes is not None:
+            return self._canvas_dataloader(dataset, self._resolve_eval_batch_size(), shuffle=False)
         return DataLoader(
             dataset,
             batch_size=self._resolve_eval_batch_size(),

@@ -336,6 +336,23 @@ model.train(dataset_dir="path/to/dataset", scale_jitter=False)
 
 `scale_jitter` defaults to `True`. Set it to `False` to use direct resize only — no random crop, so annotations near image borders are never clipped.
 
+### Rectangular (canvas) training
+
+By default every image is resized to a square. To train at native aspect ratio, pass `canvas_shapes`, a list of `(height, width)` pairs. Every side must be divisible by `patch_size * num_windows` (32 for the Nano to Large detection models):
+
+```python
+model.train(dataset_dir="path/to/dataset", canvas_shapes=[(736, 1280), (1280, 736)])
+```
+
+- Each image goes to the canvas whose aspect ratio (width / height) is closest in log space; ties go to the first canvas.
+- The image is scaled by `min(Hc / h, Wc / w)` (`rfdetr.datasets.canvas.fit_scale`). A scale between 1.0 and 1.05 is snapped to exactly 1.0 and the pixels are not resampled. The image sits at the top-left and the rest is filled with RGB (124, 116, 104). Boxes are normalised by the canvas, and the padding counts as valid image (no padding mask), as in an exported model.
+- With `scale_jitter=True` the crop branch cuts a canvas-aspect window covering 64-100% of the largest such window in the image, then fits it to the canvas.
+- Each batch holds a single canvas. With `multi_scale=True` the per-step size is a `(height, width)` pair from `compute_multi_scale_shapes` for that canvas.
+- Validation fits images the same way and maps predictions back to original pixels with the canvas and fit scale.
+- Requires the Albumentations backend (`pip install "rfdetr[augment]"`), a single device, and a detection model. `do_random_resize_via_padding=True`, Kornia/torchvision backends, segmentation and keypoints raise a `ValueError`.
+- Image sizes used to group batches come from the dataset annotation file; they must match the files.
+- `ModelConfig.resolution` stays an int (it sizes the square position table, which is interpolated at run time). `predict()` and `export()` are unchanged; pass `shape=(H, W)` there.
+
 ---
 
 ## Memory Optimization
