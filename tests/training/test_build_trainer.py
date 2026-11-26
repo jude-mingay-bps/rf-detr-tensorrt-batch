@@ -69,6 +69,7 @@ def _tc(tmp_path, **kwargs):
     defaults = dict(
         dataset_dir=str(tmp_path / "ds"),
         output_dir=str(tmp_path / "out"),
+        diagnostics={"enabled": False},  # legacy wiring is pinned here; tests/training/diagnostics covers the default
         epochs=1,
         batch_size=2,
         num_workers=0,

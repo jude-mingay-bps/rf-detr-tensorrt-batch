@@ -1077,7 +1077,7 @@ class RFDETRModelModule(LightningModule):
             The EMA-averaged inner module's underlying detection net when it is the selected model and
             available, else the base model.
         """
-        if self.train_config.eval_base_model:
+        if self.train_config.evaluates_base_model:
             return self.model
         try:
             callbacks = getattr(self.trainer, "callbacks", [])

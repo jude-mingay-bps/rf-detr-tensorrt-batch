@@ -340,7 +340,7 @@ def _append_training_callbacks(
     # Validation evaluates the base model only when explicitly asked for it, or when there is no EMA
     # model to prefer (see TrainConfig.eval_base_model). Otherwise monitor_regular carries the EMA
     # score COCOEvalCallback mirrors onto it, and the base-weights checkpoint track must stand down.
-    evaluates_base_model = tc.eval_base_model or not enable_ema
+    evaluates_base_model = tc.evaluates_base_model or not enable_ema
 
     best_model_smooth_alpha = tc.smooth_alpha
 
@@ -726,7 +726,7 @@ def build_trainer(
             eval_interval=tc.eval_interval,
             log_per_class_metrics=tc.log_per_class_metrics,
             keypoint_oks_sigmas=tc.keypoint_oks_sigmas,
-            eval_base_model=tc.eval_base_model,
+            eval_base_model=tc.evaluates_base_model,
         )
     )
 

@@ -60,6 +60,7 @@ def _base_train_config(tmp_path=None, **overrides):
     defaults = dict(
         dataset_dir=dataset_dir,
         output_dir=output_dir,
+        diagnostics={"enabled": False},  # these tests pin the legacy validation policy
         epochs=10,
         lr=1e-4,
         lr_encoder=1.5e-4,

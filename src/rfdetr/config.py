@@ -21,6 +21,8 @@ from pydantic_core import PydanticUndefined
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler, ReduceLROnPlateau
 
+from rfdetr.diagnostics_config import DiagnosticsConfig
+
 EncoderName: TypeAlias = Literal["dinov2_windowed_small", "dinov2_windowed_base", "dinov2_registers_windowed_small"]
 PathLikeStr: TypeAlias = str | Path
 
@@ -1293,6 +1295,9 @@ class TrainConfig(BaseConfig):
     # increase to re-enable and catch val-path errors before a full epoch runs).
     num_sanity_val_steps: int = 0
     compute_val_loss: bool | Literal["auto"] = "auto"
+    # Per-epoch diagnostics (raw + EMA validation metrics, prediction dumps, training scalars, data statistics,
+    # run metadata). On by default; see rfdetr.diagnostics_config.DiagnosticsConfig for the sub-switches.
+    diagnostics: DiagnosticsConfig = Field(default_factory=DiagnosticsConfig)
     # No "auto" here: unlike val/loss, nothing (schedulers, callbacks) monitors test/loss, and
     # trainer.test() runs once rather than every epoch, so consumer-based auto-detection doesn't apply.
     compute_test_loss: bool = True
@@ -1432,6 +1437,20 @@ class TrainConfig(BaseConfig):
                 "non-distributed strategy."
             )
         return self
+
+    @property
+    def evaluates_base_model(self) -> bool:
+        """Whether validation evaluates the raw (non-averaged) weights, not only the EMA weights.
+
+        ``True`` when ``eval_base_model`` is set, or when diagnostics are on with ``evaluate_raw_weights`` (the default)
+        and EMA is in use and the deprecated ``eval_ema_only`` did not ask for EMA-only evaluation. In that case
+        ``val/mAP_*`` reports the raw weights and ``val/ema_mAP_*`` the EMA weights; otherwise ``val/mAP_*`` is a copy
+        of ``val/ema_mAP_*``.
+        """
+        if self.eval_base_model:
+            return True
+        diag = self.diagnostics
+        return bool(diag.enabled and diag.evaluate_raw_weights and self.use_ema and not self.eval_ema_only)
 
     @model_validator(mode="after")
     def validate_eval_ema_only(self) -> "TrainConfig":

@@ -121,7 +121,7 @@ class TestDetectionMetricsCSV:
     def test_base_metrics_present_without_ema(self, base_model_config, base_train_config):
         """Default validation logs aggregate metrics without optional validation loss."""
         mc = base_model_config()
-        tc = base_train_config(use_ema=False, run_test=False)
+        tc = base_train_config(use_ema=False, run_test=False, diagnostics={"enabled": False})
         df = _fit_and_read_csv(mc, tc)
 
         missing = _REQUIRED_DETECTION - set(df.columns)
@@ -134,7 +134,7 @@ class TestDetectionMetricsCSV:
     def test_ema_metrics_present_with_ema_enabled(self, base_model_config, base_train_config):
         """EMA validation retains aggregate EMA metrics without optional validation loss."""
         mc = base_model_config()
-        tc = base_train_config(use_ema=True, run_test=False)
+        tc = base_train_config(use_ema=True, run_test=False, diagnostics={"enabled": False})
         df = _fit_and_read_csv(mc, tc)
 
         missing = _REQUIRED_DETECTION_EMA - set(df.columns)
