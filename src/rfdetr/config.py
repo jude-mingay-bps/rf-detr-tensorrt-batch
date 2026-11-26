@@ -1058,6 +1058,13 @@ class TrainConfig(BaseConfig):
     resume: PathLikeStr | None = None
     ema_decay: float = 0.993
     ema_tau: int = 100
+    # Optional EMA settings in epochs. When set they override ema_decay / ema_tau, resolved at train start from the real
+    # number of EMA updates per epoch U (optimizer steps per epoch / ema_update_interval), so they stay correct when the
+    # batch size, gradient accumulation or auto-batch probe changes the step count:
+    #   decay = 1 - 1 / (ema_horizon_epochs * U)   (averaging window of ema_horizon_epochs epochs)
+    #   tau   = ema_tau_epochs * U
+    ema_horizon_epochs: float | None = None
+    ema_tau_epochs: float | None = None
     lr_drop: int = 100
     checkpoint_interval: int = Field(default=10, ge=1)
     skip_best_epochs: int = Field(default=0, ge=0)
@@ -1363,6 +1370,14 @@ class TrainConfig(BaseConfig):
             raise ValueError(
                 "grad_accum_steps, auto_batch_target_effective, and auto_batch_max_targets_per_image must be >= 1."
             )
+        return v
+
+    @field_validator("ema_horizon_epochs", "ema_tau_epochs", mode="after")
+    @classmethod
+    def validate_ema_epochs(cls, v: float | None) -> float | None:
+        """Validate the EMA epoch settings are positive when given."""
+        if v is not None and not v > 0:
+            raise ValueError("ema_horizon_epochs and ema_tau_epochs must be > 0 when set.")
         return v
 
     @field_validator("auto_batch_ema_headroom", mode="after")

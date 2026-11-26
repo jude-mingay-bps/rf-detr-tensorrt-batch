@@ -288,6 +288,8 @@ def _append_training_callbacks(
                 decay=tc.ema_decay,
                 tau=tc.ema_tau,
                 update_interval_steps=tc.ema_update_interval,
+                horizon_epochs=tc.ema_horizon_epochs,
+                tau_epochs=tc.ema_tau_epochs,
             )
         )
 

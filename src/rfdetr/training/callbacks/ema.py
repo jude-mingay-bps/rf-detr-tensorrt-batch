@@ -17,6 +17,44 @@ from pytorch_lightning import Callback, LightningModule, Trainer
 from torch import Tensor
 from torch.optim.swa_utils import AveragedModel
 
+from rfdetr.utilities.logger import get_logger
+
+logger = get_logger()
+
+
+def resolve_ema_settings(
+    decay: float,
+    tau: float,
+    horizon_epochs: float | None,
+    tau_epochs: float | None,
+    updates_per_epoch: float,
+) -> tuple[float, float]:
+    """Resolve the EMA decay and tau, letting the epoch-based settings override the step-based ones.
+
+    Args:
+        decay: Step-based decay (``TrainConfig.ema_decay``).
+        tau: Step-based warm-up constant (``TrainConfig.ema_tau``).
+        horizon_epochs: Averaging window in epochs, or ``None``. Gives ``decay = 1 - 1 / (horizon_epochs * U)``.
+        tau_epochs: Warm-up constant in epochs, or ``None``. Gives ``tau = tau_epochs * U``.
+        updates_per_epoch: ``U``, the number of EMA updates in one epoch.
+
+    Returns:
+        ``(decay, tau)``. A horizon shorter than one update gives decay 0 (the average is the latest weights).
+
+    Examples:
+        >>> resolve_ema_settings(0.9997, 2000, None, None, 345)
+        (0.9997, 2000)
+        >>> decay, tau = resolve_ema_settings(0.9997, 2000, 10, 2, 345)
+        >>> round(decay, 6), tau
+        (0.99971, 690)
+    """
+    if horizon_epochs is not None:
+        decay = max(0.0, 1.0 - 1.0 / (horizon_epochs * updates_per_epoch))
+    if tau_epochs is not None:
+        tau = tau_epochs * updates_per_epoch
+    return decay, tau
+
+
 if TYPE_CHECKING:
     from rfdetr.training.module_model import RFDETRModelModule
 
@@ -35,6 +73,8 @@ class RFDETREMACallback(Callback):
             ``TrainConfig.ema_tau``.
         use_buffers: Whether buffers are averaged in addition to parameters.
         update_interval_steps: Update EMA every N optimizer steps.
+        horizon_epochs: Optional averaging window in epochs; overrides *decay* (see :func:`resolve_ema_settings`).
+        tau_epochs: Optional warm-up constant in epochs; overrides *tau*.
 
     Attributes:
         suppress_test_swap: When ``True`` the test-epoch hooks skip the EMA weight swap.  Set (and restored) by
@@ -50,10 +90,18 @@ class RFDETREMACallback(Callback):
         tau: int = 100,
         use_buffers: bool = True,
         update_interval_steps: int = 1,
+        horizon_epochs: float | None = None,
+        tau_epochs: float | None = None,
     ) -> None:
         super().__init__()
         self._decay = decay
         self._tau = tau
+        self._horizon_epochs = horizon_epochs
+        self._tau_epochs = tau_epochs
+        # Filled in on_train_start when the epoch-based settings are used; None means the step-based values apply.
+        self.updates_per_epoch: float | None = None
+        self.resolved_decay: float = decay
+        self.resolved_tau: float = tau
         self._use_buffers = use_buffers
         self._update_interval_steps = max(1, int(update_interval_steps))
         self.suppress_test_swap = False
@@ -202,6 +250,7 @@ class RFDETREMACallback(Callback):
             trainer: The Lightning Trainer instance.
             pl_module: The ``RFDETRModelModule`` being trained.
         """
+        self._resolve_epoch_settings(trainer)
         # Lightweight checkpoints deliberately restart optimizer-loop progress at
         # zero. An absolute saved guard would otherwise skip that many new batches.
         if trainer.global_step < self._latest_update_step:
@@ -209,6 +258,35 @@ class RFDETREMACallback(Callback):
         if self._pending_average_state_dict is not None and self._average_model is not None:
             self._average_model.load_state_dict(self._pending_average_state_dict)
             self._pending_average_state_dict = None
+
+    def _resolve_epoch_settings(self, trainer: Trainer) -> None:
+        """Turn ``horizon_epochs`` / ``tau_epochs`` into decay and tau using the real updates per epoch.
+
+        The EMA updates once per optimizer step (every ``update_interval_steps``-th), so with ``n`` batches per epoch
+        and ``accumulate_grad_batches = a`` there are ``ceil(n / a) / update_interval_steps`` updates per epoch. This runs at
+        train start, when the dataloader length and the accumulation are final (after the auto-batch probe), and
+        derives only from the configuration, so a resumed run resolves the same values.
+        """
+        if self._horizon_epochs is None and self._tau_epochs is None:
+            return
+        batches = trainer.num_training_batches
+        if not isinstance(batches, (int, float)) or not math.isfinite(batches) or batches < 1:
+            logger.warning("EMA epoch settings ignored: the number of training batches per epoch is unknown.")
+            return
+        accumulation = max(1, int(trainer.accumulate_grad_batches))
+        self.updates_per_epoch = math.ceil(batches / accumulation) / self._update_interval_steps
+        self.resolved_decay, self.resolved_tau = resolve_ema_settings(
+            self._decay, self._tau, self._horizon_epochs, self._tau_epochs, self.updates_per_epoch
+        )
+        self._decay, self._tau = self.resolved_decay, self.resolved_tau
+        logger.info(
+            "[ema] updates_per_epoch=%.1f decay=%.6f tau=%.1f (horizon_epochs=%s tau_epochs=%s)",
+            self.updates_per_epoch,
+            self.resolved_decay,
+            self.resolved_tau,
+            self._horizon_epochs,
+            self._tau_epochs,
+        )
 
     def should_update(
         self,
