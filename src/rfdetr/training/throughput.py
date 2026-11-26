@@ -122,7 +122,10 @@ def oom_guard(*, batch_size: int | None, output_dir: str | os.PathLike[str] | No
 
 
 def exit_on_oom(main: Any) -> Any:
-    """Run ``main()`` and exit the process with :data:`OOM_EXIT_CODE` on :class:`TrainingOutOfMemoryError`.
+    """Run ``main()`` and exit the process with :data:`OOM_EXIT_CODE` when it dies of GPU out-of-memory.
+
+    Catches :class:`TrainingOutOfMemoryError` (raised by ``RFDETR.train``) and a raw CUDA out-of-memory error (as the
+    ``rfdetr`` Lightning CLI raises it).
 
     Args:
         main: Zero-argument callable, typically a CLI entry point.
@@ -132,8 +135,10 @@ def exit_on_oom(main: Any) -> Any:
     """
     try:
         return main()
-    except TrainingOutOfMemoryError as exc:
-        print(f"[rfdetr] {exc}", file=sys.stderr)
+    except Exception as exc:
+        if not (isinstance(exc, TrainingOutOfMemoryError) or is_cuda_oom(exc)):
+            raise
+        print(f"[rfdetr] GPU out of memory, exiting with code {OOM_EXIT_CODE}: {exc}", file=sys.stderr)
         sys.exit(OOM_EXIT_CODE)
 
 

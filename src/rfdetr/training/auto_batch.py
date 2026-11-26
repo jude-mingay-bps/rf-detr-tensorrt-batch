@@ -26,7 +26,7 @@ Probe assumptions (worst-case so training does not OOM):
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, cast
 
 import torch
@@ -36,6 +36,7 @@ from rfdetr.datasets.canvas import compute_multi_scale_shapes, validate_canvas_c
 from rfdetr.datasets.coco import compute_multi_scale_scales
 from rfdetr.models import build_criterion_from_config
 from rfdetr.training.module_model import _is_builtin_fused_adamw
+from rfdetr.training.throughput import CudaMemoryReporter, MemoryReporter, module_state_bytes
 from rfdetr.utilities.logger import get_logger
 from rfdetr.utilities.tensors import NestedTensor
 
@@ -57,6 +58,50 @@ class AutoBatchResult:
     recommended_grad_accum_steps: int
     effective_batch_size: int
     device_name: str
+    peak_memory_bytes: int | None = None
+    total_memory_bytes: int | None = None
+    memory_fraction: float | None = None
+    probe_shape: Any = None
+    eval_batch_size: int | None = None
+    attempts: tuple[dict[str, Any], ...] = ()
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return a JSON-serialisable record of what the probe chose and the peak memory it saw."""
+        shape = list(self.probe_shape) if isinstance(self.probe_shape, tuple) else self.probe_shape
+        return {
+            "safe_micro_batch": self.safe_micro_batch,
+            "grad_accum_steps": self.recommended_grad_accum_steps,
+            "effective_batch_size": self.effective_batch_size,
+            "device_name": self.device_name,
+            "peak_memory_bytes": self.peak_memory_bytes,
+            "total_memory_bytes": self.total_memory_bytes,
+            "memory_fraction": self.memory_fraction,
+            "peak_fraction": (
+                self.peak_memory_bytes / self.total_memory_bytes
+                if self.peak_memory_bytes is not None and self.total_memory_bytes
+                else None
+            ),
+            "probe_shape": shape,
+            "eval_batch_size": self.eval_batch_size,
+            "attempts": list(self.attempts),
+        }
+
+
+@dataclass
+class ProbeReport:
+    """Filled in by :func:`probe_max_micro_batch` when the search is bounded by a memory fraction.
+
+    Attributes:
+        total_bytes: Total device memory.
+        fraction: The allowed fraction of ``total_bytes`` for the peak reserved memory.
+        chosen_peak_bytes: Peak reserved memory measured at the chosen batch size.
+        attempts: One entry per probed batch size: ``batch``, ``ok`` (no out-of-memory), ``peak_bytes``, ``fits``.
+    """
+
+    total_bytes: int | None = None
+    fraction: float | None = None
+    chosen_peak_bytes: int | None = None
+    attempts: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _is_cuda_oom(exc: BaseException) -> bool:
@@ -348,8 +393,16 @@ def probe_max_micro_batch(
     optimizer_weight_decay: float = 1e-4,
     optimizer_kwargs: dict[str, Any] | None = None,
     optimizer_fused: bool | None = None,
+    memory_reporter: MemoryReporter | None = None,
+    memory_fraction: float | None = None,
+    report: ProbeReport | None = None,
 ) -> int:
     """Find the largest per-device batch size that fits in memory for one train step.
+
+    With ``memory_reporter`` and ``memory_fraction`` the search is also bounded by measured memory: a candidate counts
+    as fitting only when its step ran without out-of-memory *and* the peak reserved memory it needed
+    is at most ``memory_fraction`` of the device total. The returned size is then the largest fitting one, without
+    ``safety_margin`` (the fraction is the margin). ``report`` receives the attempts and the chosen peak.
 
     Uses exponential search (1, 2, 4, ...) up to the first failure, then binary search between the last successful size
     and the first failure to get the exact maximum. The returned value is floor(max_ok * safety_margin), so
@@ -381,6 +434,9 @@ def probe_max_micro_batch(
         optimizer_weight_decay: Weight decay for the shadow AdamW optimizer (same caveat as ``optimizer_lr``).
         optimizer_kwargs: Extra AdamW kwargs from ``train_config.optimizer_kwargs`` (e.g. ``amsgrad=True``).
             Pass only when the real run uses the built-in ``"adamw"`` path -- see ``_build_shadow_optimizer``.
+        memory_reporter: Source of memory numbers for the fraction bound; ``None`` disables the bound.
+        memory_fraction: Allowed peak as a fraction of total device memory, in ``(0, 1]``.
+        report: Optional :class:`ProbeReport` filled in with the attempts and the chosen peak.
         optimizer_fused: Whether the real training run will use fused AdamW (mirrors
             ``RFDETRModelModule._use_fused_optimizer``). Forwarded to ``_build_shadow_optimizer`` so the shadow
             optimizer's step-time temporary memory matches the real one's, since fused and foreach/single-tensor
@@ -399,6 +455,9 @@ def probe_max_micro_batch(
         raise ValueError("max_micro_batch must be >= 1.")
     if not (0 < safety_margin <= 1.0):
         raise ValueError("safety_margin must be in (0, 1].")
+    bounded = memory_reporter is not None and memory_fraction is not None
+    if bounded and not (0 < cast("float", memory_fraction) <= 1.0):
+        raise ValueError("memory_fraction must be in (0, 1].")
 
     model_training = model.training
     criterion_training = criterion.training
@@ -434,8 +493,10 @@ def probe_max_micro_batch(
         # real ones, and every step after it would recount the same parameters.
         warn_missing_grads = True
 
-        def _probe(candidate_size: int) -> bool:
+        def _probe(candidate_size: int, enforce_fraction: bool = True) -> bool:
             nonlocal warn_missing_grads
+            if bounded:
+                cast("MemoryReporter", memory_reporter).reset_peak()
             ok = _probe_step(
                 model,
                 criterion,
@@ -455,7 +516,18 @@ def probe_max_micro_batch(
             )
             if ok:
                 warn_missing_grads = False
-            return ok
+            if not bounded:
+                return ok
+            reporter = cast("MemoryReporter", memory_reporter)
+            peak = reporter.peak_bytes() if ok else None
+            total = reporter.total_bytes()
+            fits = ok and (not enforce_fraction or peak <= cast("float", memory_fraction) * total)
+            if report is not None:
+                report.total_bytes, report.fraction = total, memory_fraction
+                report.attempts.append({"batch": candidate_size, "ok": ok, "peak_bytes": peak, "fits": fits})
+                if fits and enforce_fraction:
+                    report.chosen_peak_bytes = peak
+            return fits
 
         # shadow_optimizer.step() allocates AdamW's exp_avg/exp_avg_sq state lazily, on its first-ever
         # call. That first call is necessarily made without the state resident yet -- unlike every real
@@ -466,12 +538,12 @@ def probe_max_micro_batch(
         # candidate=2 already fails) without ever re-probing batch=1 under that steady-state condition.
         # Probe batch=1 twice up front so its own "safe" verdict is measured the same way every other
         # candidate's is: with the state already resident.
-        if not _probe(1):
+        if not _probe(1, enforce_fraction=False):
             raise RuntimeError(
                 "auto-batch probe failed at micro_batch_size=1. "
                 "Try lowering resolution or enabling gradient_checkpointing."
             )
-        if not _probe(1):
+        if not _probe(1, enforce_fraction=False):
             raise RuntimeError(
                 "auto-batch probe failed at micro_batch_size=1 once optimizer state is resident. "
                 "Try lowering resolution or enabling gradient_checkpointing."
@@ -503,6 +575,13 @@ def probe_max_micro_batch(
                 hi = mid - 1
 
         # safe_micro_batch <= lower_ok always, since safety_margin <= 1.0.
+        if bounded:
+            if report is not None and lower_ok == 1:
+                # Batch 1 itself may exceed the fraction; report the peak seen for it.
+                report.chosen_peak_bytes = next(
+                    (a["peak_bytes"] for a in reversed(report.attempts) if a["batch"] == 1 and a["ok"]), None
+                )
+            return lower_ok
         safe_micro_batch = max(1, math.floor(lower_ok * safety_margin))
         return safe_micro_batch
     finally:
@@ -570,6 +649,98 @@ def probe_shape(model_config: ModelConfig, train_config: TrainConfig) -> int | t
         scales = compute_multi_scale_scales(model_config.resolution, expanded_scales, patch_size, num_windows)
         return max(scales) if scales else model_config.resolution
     return model_config.resolution
+
+
+def eval_probe_shape(model_config: ModelConfig, train_config: TrainConfig) -> int | tuple[int, int]:
+    """Return the largest-area ``(height, width)`` evaluation feeds: the model resolution, or the largest canvas."""
+    canvases = getattr(train_config, "canvas_shapes", None)
+    if canvases:
+        return max((tuple(c) for c in canvases), key=lambda shape: shape[0] * shape[1])
+    return model_config.resolution
+
+
+def probe_eval_batch(
+    model: torch.nn.Module,
+    *,
+    device: torch.device,
+    resolution: int | tuple[int, int],
+    amp: bool,
+    autocast_dtype: torch.dtype | None,
+    num_channels: int,
+    memory_reporter: MemoryReporter,
+    memory_fraction: float,
+    training_state_bytes: int,
+    max_batch: int = 256,
+) -> int:
+    """Find the largest evaluation batch whose forward pass keeps the peak within the memory budget.
+
+    Evaluation runs under ``no_grad`` in eval mode, so the cost is the forward activations. During validation the
+    optimizer state, gradients and EMA copy of training are also resident; ``training_state_bytes`` accounts for what
+    this probe does not itself hold, so the sum stays at most ``memory_fraction`` of the device.
+
+    Args:
+        model: Model to run (restored to its previous train/eval mode afterwards).
+        device: CUDA device.
+        resolution: Square side or ``(height, width)`` of the largest evaluation input.
+        amp: Whether to run under autocast.
+        autocast_dtype: Autocast dtype, or ``None`` for the torch default.
+        num_channels: Image channels.
+        memory_reporter: Source of memory numbers.
+        memory_fraction: Allowed peak as a fraction of total device memory.
+        training_state_bytes: Bytes of training state resident during validation that this probe does not hold.
+        max_batch: Upper bound on the batch size tried.
+
+    Returns:
+        The evaluation batch size (at least 1). An out-of-memory error counts as not fitting.
+    """
+    was_training = model.training
+    model.eval()
+    budget = memory_fraction * memory_reporter.total_bytes() - training_state_bytes
+
+    def fits(candidate: int) -> bool:
+        memory_reporter.reset_peak()
+        try:
+            samples, _ = _make_synthetic_batch(
+                micro_batch_size=candidate,
+                resolution=resolution,
+                device=device,
+                num_classes=1,
+                num_channels=num_channels,
+            )
+            autocast_kwargs: dict[str, Any] = {"device_type": device.type, "enabled": amp}
+            if autocast_dtype is not None:
+                autocast_kwargs["dtype"] = autocast_dtype
+            with torch.no_grad(), torch.autocast(**autocast_kwargs):
+                model(samples)
+        except RuntimeError as exc:
+            if _is_cuda_oom(exc):
+                torch.cuda.empty_cache()
+                return False
+            raise
+        return memory_reporter.peak_bytes() <= budget
+
+    try:
+        best = 1
+        candidate = 2
+        upper = max_batch + 1
+        while candidate <= max_batch:
+            if fits(candidate):
+                best = candidate
+                candidate *= 2
+            else:
+                upper = candidate
+                break
+        lo, hi = best + 1, min(upper - 1, max_batch)
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            if fits(mid):
+                best, lo = mid, mid + 1
+            else:
+                hi = mid - 1
+        return best
+    finally:
+        model.train(was_training)
+        torch.cuda.empty_cache()
 
 
 def resolve_auto_batch_config(
@@ -668,6 +839,19 @@ def resolve_auto_batch_config(
         and probe_autocast_dtype is torch.bfloat16
     )
 
+    memory_fraction = getattr(train_config, "auto_batch_memory_fraction", None)
+    if not isinstance(memory_fraction, (int, float)) or isinstance(memory_fraction, bool):
+        memory_fraction = None
+    probe_report = ProbeReport()
+    memory_kwargs: dict[str, Any] = {}
+    if memory_fraction is not None:
+        # Peak-bounded search: the shadow copy of the trainable parameters the probe holds stands in for the EMA
+        # copy real training keeps, so no separate EMA headroom or safety margin is applied on top of the fraction.
+        memory_kwargs = {
+            "memory_reporter": CudaMemoryReporter(device),
+            "memory_fraction": float(memory_fraction),
+            "report": probe_report,
+        }
     safe_micro_batch = probe_max_micro_batch(
         model=model_context.model,
         criterion=criterion,
@@ -683,10 +867,11 @@ def resolve_auto_batch_config(
         autocast_dtype=probe_autocast_dtype,
         optimizer_kwargs=shadow_optimizer_kwargs,
         optimizer_fused=use_fused_optimizer,
+        **memory_kwargs,
     )
 
     use_ema = getattr(train_config, "use_ema", False)
-    if use_ema:
+    if use_ema and memory_fraction is None:
         headroom = getattr(train_config, "auto_batch_ema_headroom", 0.7)
         safe_micro_batch = max(1, math.floor(safe_micro_batch * headroom))
         logger.info("[auto-batch] Applied EMA headroom (%.2f): safe_micro_batch=%s", headroom, safe_micro_batch)
@@ -742,9 +927,38 @@ def resolve_auto_batch_config(
     logger.info("[auto-batch] This probe estimates train-step-safe micro-batch only.")
     logger.info("[auto-batch] Validation/test (especially segmentation mask eval) may require more memory.")
 
+    if memory_fraction is not None and probe_report.chosen_peak_bytes is not None and probe_report.total_bytes:
+        logger.info(
+            "[auto-batch] chose batch %s: peak reserved %.1f GiB of %.1f GiB (%.1f%%, limit %.0f%%)",
+            safe_micro_batch,
+            probe_report.chosen_peak_bytes / 2**30,
+            probe_report.total_bytes / 2**30,
+            100 * probe_report.chosen_peak_bytes / probe_report.total_bytes,
+            100 * memory_fraction,
+        )
+    eval_batch_size = None
+    if memory_fraction is not None and getattr(train_config, "auto_eval_batch_size", False):
+        eval_batch_size = probe_eval_batch(
+            model_context.model,
+            device=device,
+            resolution=eval_probe_shape(model_config, train_config),
+            amp=amp_enabled,
+            autocast_dtype=probe_autocast_dtype,
+            num_channels=getattr(model_config, "num_channels", 3),
+            memory_reporter=CudaMemoryReporter(device),
+            memory_fraction=float(memory_fraction),
+            training_state_bytes=4 * module_state_bytes(model_context.model),
+        )
+        logger.info("[auto-batch] evaluation batch size chosen from free memory: %s", eval_batch_size)
     return AutoBatchResult(
         safe_micro_batch=safe_micro_batch,
         recommended_grad_accum_steps=grad_accum_steps,
         effective_batch_size=effective_batch_size_per_device,
         device_name=device_name,
+        peak_memory_bytes=probe_report.chosen_peak_bytes,
+        total_memory_bytes=probe_report.total_bytes,
+        memory_fraction=float(memory_fraction) if memory_fraction is not None else None,
+        probe_shape=probe_resolution,
+        eval_batch_size=eval_batch_size,
+        attempts=tuple(probe_report.attempts),
     )
