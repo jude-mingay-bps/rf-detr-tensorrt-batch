@@ -188,6 +188,8 @@ class COCOEvalCallback(Callback):
         self._train_segm_skip_warned: bool = False
         self._keypoint_oks_metrics: dict[str, MetricKeypointOKS] = {}
         self._keypoint_oks_sigmas = keypoint_oks_sigmas
+        # Optional observer of every validation batch (rfdetr.training.diagnostics.DiagnosticsCallback sets it).
+        self._diagnostics_sink: Any = None
         self._in_notebook: bool
         if in_notebook is None:
             self._in_notebook = _is_running_in_notebook()
@@ -476,6 +478,10 @@ class COCOEvalCallback(Callback):
         ema_cb = self._get_ema_callback(trainer)
         ema_inner = _get_ema_inner_module(ema_cb)
         used_ema_forward = not self._eval_base_model and ema_inner is not None
+        if self._diagnostics_sink is not None:
+            self._diagnostics_sink.observe_predictions(
+                "ema" if used_ema_forward else "raw", preds, outputs["targets"], targets, batch
+            )
         if used_ema_forward:
             if self.map_metric_ema is not None:
                 self.map_metric_ema.update(preds, targets)
@@ -518,6 +524,9 @@ class COCOEvalCallback(Callback):
             # macro-F1 accumulator between the two updates only reads them.
             ema_targets = self._convert_targets(outputs["targets"], ema_preds) if self._use_segm_metrics else targets
             self.map_metric_ema.update(ema_preds, ema_targets)
+            if self._diagnostics_sink is not None:
+                self._diagnostics_sink.observe_predictions("ema", ema_preds, outputs["targets"], ema_targets, batch)
+                self._diagnostics_sink.observe_ema_outputs(pl_module, ema_outputs, outputs["targets"])
             self._update_keypoint_oks_metric(
                 trainer,
                 {"results": ema_results, "targets": outputs["targets"]},

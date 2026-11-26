@@ -23,6 +23,12 @@ from rfdetr.training.diagnostics.train_stats import (
 
 
 def _tiny_model() -> nn.Module:
+    """Return a model with parameters named like the backbone, projector, decoder and head of RF-DETR.
+
+    Examples:
+        >>> sorted(n for n, _ in _tiny_model().named_parameters())[:2]
+        ['backbone.0.encoder.layer.0.weight', 'backbone.0.encoder.layer.1.weight']
+    """
     root = nn.Module()
     root.backbone = nn.ModuleList([nn.Module()])
     root.backbone[0].encoder = nn.Module()
@@ -38,6 +44,12 @@ def _tiny_model() -> nn.Module:
 
 
 def _optimizer(model: nn.Module) -> torch.optim.Optimizer:
+    """Return SGD with one parameter group per tensor and distinct learning rates.
+
+    Examples:
+        >>> [g["lr"] for g in _optimizer(_tiny_model()).param_groups][:2]
+        [0.1, 0.2]
+    """
     # one optimizer group per tensor, as get_param_dict builds them, each with its own lr
     groups = [{"params": p, "lr": 0.1 * (i + 1)} for i, p in enumerate(model.parameters())]
     return torch.optim.SGD(groups, lr=0.1)

@@ -14,18 +14,43 @@ NAMES = {0: "cone", 1: "ball"}
 
 
 def _box(x: float, y: float, size: float) -> list[float]:
+    """Return a square ``xyxy`` box with top-left corner ``(x, y)``.
+
+    Examples:
+        >>> _box(1, 2, 3)
+        [1, 2, 4, 5]
+    """
     return [x, y, x + size, y + size]
 
 
 def _gt(image_id: int, boxes: list, labels: list, scale=(1.0, 1.0)) -> m.ImageGT:
+    """Build ground truth for one image.
+
+    Examples:
+        >>> _gt(1, [[0, 0, 2, 2]], [0]).boxes.shape
+        (1, 4)
+    """
     return m.ImageGT(image_id, np.array(boxes, float).reshape(-1, 4), np.array(labels, np.int64), scale, (100, 100))
 
 
 def _det(boxes: list, scores: list, labels: list) -> m.ImageDet:
+    """Build detections for one image.
+
+    Examples:
+        >>> _det([], [], []).boxes.shape
+        (0, 4)
+    """
     return m.ImageDet(np.array(boxes, float).reshape(-1, 4), np.array(scores, float), np.array(labels, np.int64))
 
 
 def _evaluate(gts, dets, **kwargs):
+    """Run ``evaluate_track`` on a list of ground-truth records and a dict of detections.
+
+    Examples:
+        >>> gt = _gt(1, [_box(0, 0, 20)], [0])
+        >>> _evaluate([gt], {1: _det([_box(0, 0, 20)], [0.9], [0])})["classes"]["cone"]["ap50"]
+        1.0
+    """
     return m.evaluate_track({g.image_id: g for g in gts}, dets, NAMES, **kwargs)
 
 
@@ -95,6 +120,12 @@ class TestSizeBands:
 class TestOperatingPoint:
     @staticmethod
     def _scenario():
+        """Three ground-truth cones and four detections, one of them a false positive.
+
+        Examples:
+            >>> TestOperatingPoint._scenario()[1][1].scores.tolist()
+            [0.9, 0.8, 0.7, 0.3]
+        """
         # three ground-truth cones; detections: TP 0.9, FP 0.8, TP 0.7 (loose but >= 0.5 IoU), TP 0.3
         gts = [_gt(1, [_box(0, 0, 20), _box(40, 0, 20), _box(80, 0, 20)], [0, 0, 0])]
         boxes = [_box(0, 0, 20), _box(0, 60, 20), _box(40, 0, 20), _box(80, 0, 20)]

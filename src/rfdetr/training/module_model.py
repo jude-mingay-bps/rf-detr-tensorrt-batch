@@ -605,6 +605,9 @@ class RFDETRModelModule(LightningModule):
             loss_for_backward = None
         weight_dict = self.criterion.weight_dict
         loss: Tensor = torch.stack([loss_dict[k] * weight_dict[k] for k in loss_dict if k in weight_dict]).sum()
+        diagnostics_hook = getattr(self, "_diagnostics_hook", None)
+        if diagnostics_hook is not None:
+            diagnostics_hook.record_losses(loss, loss_dict)
         # Automatic optimization path: divide by accumulate_grad_batches so the accumulated
         # gradient matches a single large batch, matching the legacy engine.  PTL accumulates
         # full-scale gradients by default; dividing here keeps the effective LR identical.
@@ -1103,12 +1106,18 @@ class RFDETRModelModule(LightningModule):
             Dict with ``results`` (postprocessed predictions) and ``targets``.
         """
         samples, targets = batch
-        outputs = self._resolve_eval_model()(samples)
+        eval_model = self._resolve_eval_model()
+        outputs = eval_model(samples)
         if self._should_compute_val_loss:
             loss_dict = self.criterion(outputs, targets)
             weight_dict = self.criterion.weight_dict
             loss = sum(loss_dict[k] * weight_dict[k] for k in loss_dict if k in weight_dict)
             self._log_val_loss_metrics(loss, loss_dict, batch_size=len(targets))
+            diagnostics_hook = getattr(self, "_diagnostics_hook", None)
+            if diagnostics_hook is not None:
+                diagnostics_hook.record_val_loss(
+                    "raw" if eval_model is self.model else "ema", loss, loss_dict, weight_dict
+                )
 
         results = self._postprocess_targets(outputs, targets)
         return {"results": results, "targets": targets}
@@ -1149,6 +1158,9 @@ class RFDETRModelModule(LightningModule):
             ``True`` when the loss is requested outright, or when the ``"auto"`` policy finds a ``val/loss`` consumer.
         """
         if self.train_config.compute_val_loss is True:
+            return True
+        diagnostics = self.train_config.diagnostics
+        if diagnostics.enabled and diagnostics.validation_loss and self.train_config.compute_val_loss == "auto":
             return True
         return self.train_config.compute_val_loss == "auto" and self._validation_loss_is_monitored
 

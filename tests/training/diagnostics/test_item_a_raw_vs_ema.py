@@ -21,6 +21,12 @@ from rfdetr.training.callbacks.coco_eval import COCOEvalCallback
 
 
 def _targets() -> list[dict]:
+    """Return one 200 x 100 image with a single 40 x 20 px box of class 1.
+
+    Examples:
+        >>> _targets()[0]["labels"].tolist()
+        [1]
+    """
     return [
         {
             "boxes": torch.tensor([[0.5, 0.5, 0.2, 0.2]]),  # 40 x 20 px box at (80, 40) of a 200 x 100 image
@@ -32,6 +38,12 @@ def _targets() -> list[dict]:
 
 
 def _preds(box: list[float]) -> list[dict]:
+    """Return one prediction of class 1 with score 0.9 at ``box`` (original pixels).
+
+    Examples:
+        >>> _preds([0.0, 0.0, 1.0, 1.0])[0]["scores"].tolist()
+        [0.8999999761581421]
+    """
     return [{"boxes": torch.tensor([box]), "scores": torch.tensor([0.9]), "labels": torch.tensor([1])}]
 
 
@@ -39,6 +51,12 @@ GOOD, BAD = [80.0, 40.0, 120.0, 60.0], [0.0, 0.0, 10.0, 10.0]
 
 
 def _run_validation_epoch(eval_base_model: bool) -> dict[str, float]:
+    """Run one validation epoch through ``COCOEvalCallback`` and return every logged ``val/`` scalar.
+
+    Examples:
+        >>> _run_validation_epoch(True)["val/mAP_50"]  # doctest: +SKIP
+        1.0
+    """
     """Raw weights predict the box exactly; EMA weights miss it.
 
     Return every logged scalar.

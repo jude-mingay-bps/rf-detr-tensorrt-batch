@@ -303,6 +303,10 @@ result = subprocess.run(
 > - Target Python version: 3.10+
 > - **Helper functions in `tests/` need a doctest too**: any non-`test_*` function used by tests (fixture builders, assertion helpers, reference implementations) needs a docstring with an `Examples` doctest that exercises it directly — `pyproject.toml` runs `--doctest-plus` across `tests/` on purpose. Skip the live doctest (`# doctest: +SKIP` + one-line reason) only when the helper can't run standalone (e.g. a `@pytest.fixture`, or needs real GPU/XLA/network hardware).
 
+### Training diagnostics
+
+`TrainConfig.diagnostics` (`rfdetr/diagnostics_config.py`) switches per-epoch diagnostics, on by default. The logic lives in `rfdetr/training/diagnostics/` (pure-numpy `metrics.py`, `dumps.py`, `jsonl.py`, `data_stats.py`, `train_stats.py`, `metadata.py`, and `DiagnosticsCallback`). `COCOEvalCallback` and `RFDETRModelModule` only forward observations to it through `_diagnostics_sink` / `_diagnostics_hook`; keep it that way and keep diagnostics read-only (detached copies, `no_grad`, no random draws) so training numerics do not depend on it. Validation evaluates the raw weights as well as the EMA weights whenever `TrainConfig.evaluates_base_model` is true; use that property, not `eval_base_model`, to decide which weights validation forwards.
+
 ## Common Workflows
 
 ### Making Changes

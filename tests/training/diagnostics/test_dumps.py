@@ -15,6 +15,12 @@ from rfdetr.training.diagnostics.metrics import ImageDet, ImageGT
 
 
 def _dets() -> dict[int, ImageDet]:
+    """Detections of image 7 (three boxes) and of an empty image 9.
+
+    Examples:
+        >>> sorted(_dets())
+        [7, 9]
+    """
     return {
         7: ImageDet(
             np.array([[10.0, 20.0, 30.0, 60.0], [0.0, 0.0, 5.0, 5.0], [1.0, 1.0, 2.0, 2.0]]),

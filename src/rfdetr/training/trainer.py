@@ -37,6 +37,7 @@ from rfdetr.training.callbacks import (
     RFDETREMACallback,
 )
 from rfdetr.training.callbacks.coco_eval import COCOEvalCallback
+from rfdetr.training.diagnostics.callback import DiagnosticsCallback
 from rfdetr.training.epoch_wandb_logger import EpochWandbLogger
 from rfdetr.utilities.logger import get_logger
 
@@ -729,6 +730,10 @@ def build_trainer(
             eval_base_model=tc.evaluates_base_model,
         )
     )
+
+    # Per-epoch diagnostics: observes COCOEvalCallback (hence appended after it) and the module; read-only.
+    if include_training_callbacks and tc.diagnostics.enabled:
+        callbacks.append(DiagnosticsCallback(tc.diagnostics, tc.output_dir, resumed=bool(tc.resume)))
 
     # eval_interval must skip the whole validation loop, not just metric logging: without
     # check_val_every_n_epoch Lightning runs (and COCOEvalCallback discards) a full validation
