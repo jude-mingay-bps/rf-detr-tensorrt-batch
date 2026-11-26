@@ -144,8 +144,13 @@ class TestResolveRecordsTheChoice:
         model_context = SimpleNamespace(device=torch.device("cuda"), model=_Tiny())
         model_config = SimpleNamespace(resolution=64, num_classes=5, amp=False, segmentation_head=False)
         train_config = SimpleNamespace(
-            batch_size="auto", auto_batch_target_effective=16, use_ema=True, auto_batch_ema_headroom=0.5,
-            auto_batch_memory_fraction=0.88, auto_eval_batch_size=False, **train_overrides,
+            batch_size="auto",
+            auto_batch_target_effective=16,
+            use_ema=True,
+            auto_batch_ema_headroom=0.5,
+            auto_batch_memory_fraction=0.88,
+            auto_eval_batch_size=False,
+            **train_overrides,
         )
         criterion = MagicMock()
         criterion.to.return_value = criterion
@@ -177,7 +182,10 @@ class TestResolveRecordsTheChoice:
         model_context = SimpleNamespace(device=torch.device("cuda"), model=_Tiny())
         model_config = SimpleNamespace(resolution=64, num_classes=5, amp=False, segmentation_head=False)
         train_config = SimpleNamespace(
-            batch_size="auto", auto_batch_target_effective=16, use_ema=True, auto_batch_ema_headroom=0.5,
+            batch_size="auto",
+            auto_batch_target_effective=16,
+            use_ema=True,
+            auto_batch_ema_headroom=0.5,
         )
         criterion = MagicMock()
         criterion.to.return_value = criterion

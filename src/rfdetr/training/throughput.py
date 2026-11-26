@@ -447,7 +447,8 @@ def cast_floating_to_float32(value: Any) -> Any:
         A structure of the same shape.
 
     Examples:
-        >>> out = cast_floating_to_float32({"a": torch.ones(2, dtype=torch.bfloat16), "b": [torch.zeros(1, dtype=torch.long)]})
+        >>> tree = {"a": torch.ones(2, dtype=torch.bfloat16), "b": [torch.zeros(1, dtype=torch.long)]}
+        >>> out = cast_floating_to_float32(tree)
         >>> out["a"].dtype, out["b"][0].dtype
         (torch.float32, torch.int64)
     """

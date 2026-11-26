@@ -99,8 +99,7 @@ def get_param_dict(
         if (n not in backbone_named_param_lr_pairs and decoder_key not in n and p.requires_grad)
     ]
     other_param_dicts = [
-        _with_weight_decay_policy({"params": param, "lr": args.lr}, name, exclude)
-        for name, param in other_named
+        _with_weight_decay_policy({"params": param, "lr": args.lr}, name, exclude) for name, param in other_named
     ]
 
     final_param_dicts = other_param_dicts + backbone_param_lr_pairs + decoder_param_lr_pairs

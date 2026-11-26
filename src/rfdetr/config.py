@@ -1316,7 +1316,8 @@ class TrainConfig(BaseConfig):
     # (safety margin 0.9 and ``auto_batch_ema_headroom``). Only used when batch_size="auto".
     auto_batch_memory_fraction: float | None = 0.88
     # With batch_size="auto" and eval_batch_size=None, size the evaluation batch from measured free GPU memory (a
-    # forward-only probe at the largest evaluation shape, at most ``auto_batch_memory_fraction`` of the device) instead of
+    # forward-only probe at the largest evaluation shape, at most ``auto_batch_memory_fraction`` of the device)
+    # instead of
     # reusing the training batch size. Evaluation runs under no_grad, so a larger batch only changes the speed.
     auto_eval_batch_size: bool = True
     # Default off: autotune the fastest cuDNN convolution algorithm per input shape. It changes only which kernel runs,

@@ -421,7 +421,9 @@ def _prepare_run_config(
             config.eval_batch_size = auto_batch.eval_batch_size
         _write_auto_batch_record(getattr(config, "output_dir", None), auto_batch)
         _allocator_note = allocator_advice()
-        if _allocator_note is not None and (getattr(config, "multi_scale", False) or getattr(config, "canvas_shapes", None)):
+        if _allocator_note is not None and (
+            getattr(config, "multi_scale", False) or getattr(config, "canvas_shapes", None)
+        ):
             logger.warning(_allocator_note)
         logger.info(
             "[auto-batch] resolved train config: batch_size=%s grad_accum_steps=%s effective_batch_size=%s",

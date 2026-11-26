@@ -153,9 +153,9 @@ def strip_checkpoint(
     the stripped file.  Also preserves ``rfdetr_version`` (when present) for provenance tracking.
 
     Also preserves ``model_config`` and ``model_config_type`` (when present) so ``from_checkpoint()`` rebuilds the
-    trained architecture instead of a default-resolution model, and ``state_dict``, ``global_step``, ``pytorch-lightning_version``, ``loops``, ``optimizer_states``, and
-    ``lr_schedulers`` when present so the stripped checkpoint can still be used directly with
-    ``trainer.fit(ckpt_path=...)``.
+    trained architecture instead of a default-resolution model, and ``state_dict``, ``global_step``,
+    ``pytorch-lightning_version``, ``loops``, ``optimizer_states``, and ``lr_schedulers`` when present so the
+    stripped checkpoint can still be used directly with ``trainer.fit(ckpt_path=...)``.
 
     Overwrites the file atomically so a partial write cannot corrupt it.
 

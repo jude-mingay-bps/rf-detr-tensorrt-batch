@@ -125,7 +125,9 @@ class TestAllocatorAdvice:
 
 class TestShapes:
     def test_multi_scale_shapes_are_square_and_distinct(self) -> None:
-        shapes = training_shapes(RFDETRMediumConfig(pretrain_weights=None, device="cpu"), _train_config(multi_scale=True))
+        shapes = training_shapes(
+            RFDETRMediumConfig(pretrain_weights=None, device="cpu"), _train_config(multi_scale=True)
+        )
         assert len(shapes) == len(set(shapes)) >= 5
         assert all(height == width for height, width in shapes)
 
@@ -217,7 +219,11 @@ class TestWeightDecayGroups:
     def test_option_zeroes_decay_for_biases_and_norms_only(self, tiny_model) -> None:
         groups, model = self._groups(tiny_model, True)
         names = {id(p): n for n, p in model.named_parameters()}
-        decayed = [g for g in groups if g.get("weight_decay") == 0.0 and not any(g["params"] is p for p in model.backbone.parameters())]
+        decayed = [
+            g
+            for g in groups
+            if g.get("weight_decay") == 0.0 and not any(g["params"] is p for p in model.backbone.parameters())
+        ]
         assert decayed
         for group in decayed:
             name = names[id(group["params"])]

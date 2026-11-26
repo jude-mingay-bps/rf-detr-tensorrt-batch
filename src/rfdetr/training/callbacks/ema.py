@@ -263,7 +263,8 @@ class RFDETREMACallback(Callback):
         """Turn ``horizon_epochs`` / ``tau_epochs`` into decay and tau using the real updates per epoch.
 
         The EMA updates once per optimizer step (every ``update_interval_steps``-th), so with ``n`` batches per epoch
-        and ``accumulate_grad_batches = a`` there are ``ceil(n / a) / update_interval_steps`` updates per epoch. This runs at
+        and ``accumulate_grad_batches = a`` there are ``ceil(n / a) / update_interval_steps`` updates per epoch. This
+        runs at
         train start, when the dataloader length and the accumulation are final (after the auto-batch probe), and
         derives only from the configuration, so a resumed run resolves the same values.
         """
