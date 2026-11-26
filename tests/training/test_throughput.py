@@ -37,7 +37,7 @@ GIB = 2**30
 
 
 def _train_config(**overrides) -> TrainConfig:
-    return TrainConfig(dataset_dir=".", output_dir=".", batch_size=1, **overrides)
+    return TrainConfig(**{"dataset_dir": ".", "output_dir": ".", "batch_size": 1, **overrides})
 
 
 class TestOutOfMemory:
@@ -228,3 +228,42 @@ class TestWeightDecayGroups:
         excluded, _ = self._groups(tiny_model, True)
         assert [g["lr"] for g in plain] == [g["lr"] for g in excluded]
         assert [id(g["params"]) for g in plain] == [id(g["params"]) for g in excluded]
+
+
+class TestAutoWorkers:
+    """num_workers="auto" is resolved from the CPU count and shared memory when the dataloaders are first built."""
+
+    @staticmethod
+    def _datamodule(monkeypatch, shm_bytes: int, **overrides):
+        from rfdetr.training import module_data
+
+        monkeypatch.setattr(module_data, "effective_cpu_count", lambda: 20)
+        monkeypatch.setattr(module_data, "read_shm_bytes", lambda: shm_bytes)
+        monkeypatch.setattr(module_data, "read_available_host_bytes", lambda: 80 * GIB)
+        model_config = RFDETRNanoConfig(pretrain_weights=None, device="cpu", num_classes=1)
+        return module_data.RFDETRDataModule(model_config, _train_config(num_workers="auto", **overrides))
+
+    def test_auto_uses_sixteen_workers_and_deep_prefetch_with_ample_memory(self, monkeypatch) -> None:
+        datamodule = self._datamodule(monkeypatch, 64 * GIB, batch_size=8)
+        datamodule._apply_dataloader_recommendation()
+        assert (datamodule._num_workers, datamodule._prefetch_factor) == (16, 4)
+        assert datamodule._persistent_workers and datamodule._eval_num_workers == 8
+
+    def test_auto_shrinks_to_fit_a_small_shm(self, monkeypatch) -> None:
+        datamodule = self._datamodule(monkeypatch, GIB, batch_size=8)
+        datamodule._apply_dataloader_recommendation()
+        assert datamodule._num_workers * datamodule._prefetch_factor < 16 * 4
+
+    def test_explicit_prefetch_wins_over_the_recommendation(self, monkeypatch) -> None:
+        datamodule = self._datamodule(monkeypatch, 64 * GIB, batch_size=8, prefetch_factor=3)
+        datamodule._apply_dataloader_recommendation()
+        assert datamodule._prefetch_factor == 3
+
+    def test_integer_workers_are_untouched(self, monkeypatch) -> None:
+        from rfdetr.training import module_data
+
+        monkeypatch.setattr(module_data, "read_shm_bytes", lambda: 64 * GIB)
+        model_config = RFDETRNanoConfig(pretrain_weights=None, device="cpu", num_classes=1)
+        datamodule = module_data.RFDETRDataModule(model_config, _train_config(num_workers=3, batch_size=2))
+        datamodule._apply_dataloader_recommendation()
+        assert datamodule._num_workers == 3 and datamodule._eval_num_workers == 3
