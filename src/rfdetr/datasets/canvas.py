@@ -92,7 +92,9 @@ def route_canvas(image_hw: tuple[int, int], canvases: Sequence[tuple[int, int]])
     return best_index
 
 
-def validate_canvas_shapes(canvas_shapes: Sequence[Sequence[int]], block_size: int | None = None) -> list[tuple[int, int]]:
+def validate_canvas_shapes(
+    canvas_shapes: Sequence[Sequence[int]], block_size: int | None = None
+) -> list[tuple[int, int]]:
     """Validate canvas ``(height, width)`` pairs and return them as a list of int tuples.
 
     Args:
@@ -186,8 +188,8 @@ def _clip_and_filter(target: dict[str, Any], width: int, height: int) -> None:
 class CanvasRandomCrop:
     """Route the image to a canvas and, with some probability, crop a canvas-aspect window from it.
 
-    The window covers a uniform random area fraction in ``[min_area_fraction, 1]`` of the largest canvas-aspect rectangle
-    that fits inside the image, at a uniform random position. It is a plain slice (no resampling); the later
+    The window covers a uniform random area fraction in ``[min_area_fraction, 1]`` of the largest canvas-aspect
+    rectangle that fits inside the image, at a uniform random position. It is a plain slice (no resampling); the later
     :class:`FitToCanvas` step resamples once. Boxes are clipped to the window and boxes with no remaining area are
     dropped.
 
@@ -235,28 +237,25 @@ class CanvasRandomCrop:
 class FitToCanvas:
     """Fit the image onto its canvas (top-left, aspect preserved) and pad the rest with :data:`CANVAS_FILL_RGB`.
 
-    Must be the last geometric step. Writes ``size`` (the fitted-to shape), ``fit_scale`` and ``canvas_index`` to the
-    target; ``orig_size`` is left unchanged. Masks and keypoints are not supported.
+    Must be the last geometric step. Writes ``size`` (the canvas), ``fit_scale`` and ``canvas_index`` to the target;
+    ``orig_size`` is left unchanged. Masks and keypoints are not supported.
+
+    The fit is always to the canvas itself, with or without multi-scale training, so a frame that fits at scale 1.0 is
+    never resampled here. Multi-scale resizes the collated batch in ``RFDETRModelModule.on_train_batch_start``; a step
+    that draws the canvas's own shape leaves the batch as it is.
 
     Args:
         canvases: Canvas ``(height, width)`` pairs used for routing.
-        fit_shapes: Shape actually fitted to for each canvas (same length). ``None`` means the canvases themselves;
-            multi-scale training passes the largest multi-scale shape of each canvas.
     """
 
-    def __init__(
-        self, canvases: Sequence[tuple[int, int]], fit_shapes: Sequence[tuple[int, int]] | None = None
-    ) -> None:
+    def __init__(self, canvases: Sequence[tuple[int, int]]) -> None:
         self.canvases = list(canvases)
-        self.fit_shapes = list(fit_shapes) if fit_shapes is not None else list(canvases)
-        if len(self.fit_shapes) != len(self.canvases):
-            raise ValueError("fit_shapes must have one entry per canvas.")
 
     def __call__(self, image: Image.Image, target: dict[str, Any]) -> tuple[Image.Image, dict[str, Any]]:
         """Fit one ``(image, target)`` pair."""
         target = dict(target)
         index = _resolve_canvas(image, target, self.canvases)
-        canvas_h, canvas_w = self.fit_shapes[index]
+        canvas_h, canvas_w = self.canvases[index]
         width, height = image.size
         scale = fit_scale((height, width), (canvas_h, canvas_w))
         new_h, new_w = fitted_size((height, width), (canvas_h, canvas_w))
@@ -301,27 +300,6 @@ def compute_multi_scale_shapes(
         new_long = max(2 * block, math.floor(new_short * long / short / block + 0.5) * block)
         shapes.append((new_short, new_long) if canvas_hw[0] <= canvas_hw[1] else (new_long, new_short))
     return shapes
-
-
-def canvas_fit_shapes(
-    canvases: Sequence[tuple[int, int]],
-    *,
-    multi_scale: bool,
-    expanded_scales: bool,
-    patch_size: int,
-    num_windows: int,
-) -> list[tuple[int, int]]:
-    """Return the shape each canvas is fitted to in the dataset transform.
-
-    Without multi-scale this is the canvas. With multi-scale it is the largest-area multi-scale shape of the canvas, and
-    ``on_train_batch_start`` later downsizes the batch to a randomly chosen shape of the same list.
-    """
-    if not multi_scale:
-        return list(canvases)
-    return [
-        max(compute_multi_scale_shapes(canvas, expanded_scales, patch_size, num_windows), key=lambda s: s[0] * s[1])
-        for canvas in canvases
-    ]
 
 
 def dataset_image_sizes(dataset: Any) -> list[tuple[int, int]]:

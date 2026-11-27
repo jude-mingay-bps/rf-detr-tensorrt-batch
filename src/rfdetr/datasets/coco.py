@@ -47,7 +47,6 @@ from rfdetr.datasets.canvas import (
     CROP_MIN_AREA_FRACTION,
     CanvasRandomCrop,
     FitToCanvas,
-    canvas_fit_shapes,
     compute_multi_scale_shapes,
 )
 from rfdetr.datasets.kornia_transforms import is_gpu_postprocess, resolve_backend_for_build
@@ -1330,10 +1329,6 @@ def make_canvas_transforms(
     image_set: str,
     canvas_shapes: list[tuple[int, int]],
     *,
-    multi_scale: bool,
-    expanded_scales: bool,
-    patch_size: int,
-    num_windows: int,
     aug_config: dict[str, dict[str, Any]] | None = None,
     scale_jitter: bool = True,
     keypoint_flip_pairs: list[int] | None = None,
@@ -1342,17 +1337,13 @@ def make_canvas_transforms(
 
     Training runs :class:`CanvasRandomCrop` (the scale-jitter branch, 50% when ``scale_jitter``), the Albumentations
     augmentations, then :class:`FitToCanvas` as the last geometric step, then tensor conversion and normalisation
-    (boxes end up normalised by the fitted-to shape). Evaluation splits only fit and normalise. With ``multi_scale`` the
-    training fit targets the largest multi-scale shape of the image's canvas; the per-step downsize happens in
-    ``RFDETRModelModule.on_train_batch_start``.
+    (boxes end up normalised by the canvas). Evaluation splits only fit and normalise. Every split fits to the canvas
+    itself, so a frame that fits at scale 1.0 leaves the dataset with its own pixels; multi-scale training resizes the
+    batch per step in ``RFDETRModelModule.on_train_batch_start`` and needs nothing from this pipeline.
 
     Args:
         image_set: ``"train"``, ``"val"``, ``"test"`` or ``"val_speed"``.
         canvas_shapes: Canvas ``(height, width)`` pairs.
-        multi_scale: Whether multi-scale training is on.
-        expanded_scales: Passed to :func:`compute_multi_scale_shapes`.
-        patch_size: Model patch size.
-        num_windows: Window count.
         aug_config: Albumentations augmentation config; ``None`` uses ``AUG_CONFIG``, ``{}`` disables augmentation.
         scale_jitter: Enables the canvas-aspect crop branch.
         keypoint_flip_pairs: Forwarded to the augmentation builder.
@@ -1370,14 +1361,7 @@ def make_canvas_transforms(
     normalize = Normalize()
     if image_set != "train":
         return Compose([FitToCanvas(canvas_shapes), to_image, to_float, normalize])
-    fit_shapes = canvas_fit_shapes(
-        canvas_shapes,
-        multi_scale=multi_scale,
-        expanded_scales=expanded_scales,
-        patch_size=patch_size,
-        num_windows=num_windows,
-    )
-    logger.info(f"Using canvas training with canvases {canvas_shapes} (fit shapes {fit_shapes})")
+    logger.info(f"Using canvas training with canvases {canvas_shapes}")
     aug_wrappers = AlbumentationsWrapper.from_config(
         aug_config if aug_config is not None else AUG_CONFIG,
         keypoint_flip_pairs=keypoint_flip_pairs,
@@ -1386,7 +1370,7 @@ def make_canvas_transforms(
         [
             CanvasRandomCrop(canvas_shapes, probability=0.5 if scale_jitter else 0.0),
             *aug_wrappers,
-            FitToCanvas(canvas_shapes, fit_shapes),
+            FitToCanvas(canvas_shapes),
             to_image,
             to_float,
             normalize,
@@ -1464,10 +1448,6 @@ def build_coco(image_set: str, args: Any, resolution: int) -> CocoDetection:
             transforms=make_canvas_transforms(
                 image_set,
                 canvas_shapes,
-                multi_scale=args.multi_scale,
-                expanded_scales=args.expanded_scales,
-                patch_size=args.patch_size,
-                num_windows=args.num_windows,
                 aug_config=aug_config,
                 scale_jitter=scale_jitter,
                 keypoint_flip_pairs=keypoint_flip_pairs,
@@ -1603,10 +1583,6 @@ def build_roboflow_from_coco(image_set: str, args: Any, resolution: int) -> Coco
             transforms=make_canvas_transforms(
                 image_set,
                 canvas_shapes,
-                multi_scale=multi_scale,
-                expanded_scales=expanded_scales,
-                patch_size=patch_size,
-                num_windows=num_windows,
                 aug_config=aug_config,
                 scale_jitter=scale_jitter,
                 keypoint_flip_pairs=keypoint_flip_pairs,

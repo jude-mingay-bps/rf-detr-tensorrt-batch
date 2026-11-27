@@ -112,13 +112,14 @@ class TestCanvasDataModule:
         image_ids = sorted(int(t["image_id"]) for _, targets in data_module.val_dataloader() for t in targets)
         assert image_ids == list(range(len(IMAGE_SIZES)))
 
-    def test_multi_scale_dataset_targets_the_largest_shape(self, tmp_path, tiny_dataset):
+    def test_multi_scale_dataset_yields_the_canvas(self, tmp_path, tiny_dataset):
+        """With multi-scale on the dataset still fits to the canvas; the per-step resize is the model module's."""
         model_config, train_config = _configs(tmp_path, tiny_dataset, multi_scale=True, expanded_scales=True)
         data_module = RFDETRDataModule(model_config, train_config)
         data_module.setup("fit")
-        samples, _ = next(iter(data_module.train_dataloader()))
-        # Nano block is 32: the largest shape of (128, 192) has short side (4 + 5) * 32 = 288 and long side 448
-        assert tuple(samples.tensors.shape[-2:]) in {(288, 448), (448, 288)}
+        samples, targets = next(iter(data_module.train_dataloader()))
+        canvas = tuple(train_config.canvas_shapes[int(targets[0]["canvas_index"].item())])
+        assert tuple(samples.tensors.shape[-2:]) == canvas
 
     def test_unsupported_torchvision_backend_is_rejected_at_setup(self, tmp_path, tiny_dataset):
         model_config, train_config = _configs(tmp_path, tiny_dataset)

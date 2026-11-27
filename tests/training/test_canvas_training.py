@@ -5,6 +5,7 @@
 # ------------------------------------------------------------------------
 """Tests for rectangular ("canvas") training: config, data module, per-step resize, auto-batch and evaluation."""
 
+import random
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -126,7 +127,9 @@ class TestValidateCanvasConfig:
             validate_canvas_config(model_config, _train_config(tmp_path, canvas_shapes=[(432, 768)]))
 
     def test_keypoints_are_rejected(self, tmp_path):
-        model_config = SimpleNamespace(patch_size=16, num_windows=2, segmentation_head=False, use_grouppose_keypoints=True)
+        model_config = SimpleNamespace(
+            patch_size=16, num_windows=2, segmentation_head=False, use_grouppose_keypoints=True
+        )
         with pytest.raises(ValueError, match="keypoint"):
             validate_canvas_config(model_config, _train_config(tmp_path, canvas_shapes=CANVASES))
 
@@ -219,8 +222,9 @@ class TestOnTrainBatchStartCanvas:
             module = RFDETRModelModule(_medium(), tc)
         module._trainer = SimpleNamespace(global_step=step)
         type(module).trainer = property(lambda self: self._trainer)
-        h, w = {0: (896, 1568), 1: (1568, 896)}[canvas_index]
-        samples = NestedTensor(torch.zeros(2, 3, h, w), torch.zeros(2, h, w, dtype=torch.bool))
+        h, w = CANVASES[canvas_index]  # the dataset fits every sample to its canvas
+        pixels = torch.rand(2, 3, h, w, generator=torch.Generator().manual_seed(0))
+        samples = NestedTensor(pixels, torch.zeros(2, h, w, dtype=torch.bool))
         targets = [{"canvas_index": torch.tensor([canvas_index]), "orig_size": torch.tensor([h, w])} for _ in range(2)]
         return module, (samples, targets)
 
@@ -254,7 +258,33 @@ class TestOnTrainBatchStartCanvas:
     def test_multi_scale_off_leaves_the_batch_alone(self, tmp_path):
         module, batch = self._module(tmp_path, 0, multi_scale=False)
         module.on_train_batch_start(batch, 0)
-        assert tuple(batch[0].tensors.shape[-2:]) == (896, 1568)
+        assert tuple(batch[0].tensors.shape[-2:]) == (736, 1280)
+
+    @pytest.mark.parametrize("canvas_index", [pytest.param(0, id="landscape"), pytest.param(1, id="portrait")])
+    def test_step_that_draws_the_canvas_does_not_resample(self, tmp_path, canvas_index):
+        """At the native shape the batch tensor is passed on as it is: no interpolation, not even an identity one."""
+        from rfdetr.datasets.coco import compute_multi_scale_shapes
+
+        shapes = compute_multi_scale_shapes(CANVASES[canvas_index], True, 16, 2)
+        step = next(s for s in range(500) if random.Random(s).choice(shapes) == CANVASES[canvas_index])
+        module, batch = self._module(tmp_path, canvas_index, step=step)
+        tensors, mask = batch[0].tensors, batch[0].mask
+        module.on_train_batch_start(batch, 0)
+        assert batch[0].tensors is tensors
+        assert batch[0].mask is mask
+
+    def test_other_steps_resample_the_canvas_once(self, tmp_path):
+        """Any other shape is one bilinear resize of the canvas-sized batch."""
+        from rfdetr.datasets.coco import compute_multi_scale_shapes
+
+        shapes = compute_multi_scale_shapes(CANVASES[0], True, 16, 2)
+        step = next(s for s in range(500) if random.Random(s).choice(shapes) != CANVASES[0])
+        module, batch = self._module(tmp_path, 0, step=step)
+        source = batch[0].tensors.clone()
+        module.on_train_batch_start(batch, 0)
+        shape = random.Random(step).choice(shapes)
+        expected = torch.nn.functional.interpolate(source, size=shape, mode="bilinear", align_corners=False)
+        torch.testing.assert_close(batch[0].tensors, expected)
 
 
 def _canvas_target(orig_hw, size_hw, scale, boxes):

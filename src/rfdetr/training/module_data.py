@@ -23,11 +23,11 @@ from rfdetr.datasets.aug_configs import AUG_CONFIG
 from rfdetr.datasets.canvas import CanvasBatchSampler, dataset_image_sizes, route_canvas, validate_canvas_config
 from rfdetr.datasets.yolo import YoloSplitUnavailableError
 from rfdetr.training.throughput import (
+    collated_batch_shape,
     effective_cpu_count,
     read_available_host_bytes,
     read_shm_bytes,
     recommend_dataloader_settings,
-    training_shapes,
     warn_if_small_shm,
 )
 from rfdetr.utilities.box_ops import box_xyxy_to_cxcywh
@@ -429,8 +429,7 @@ class RFDETRDataModule(LightningDataModule):
         if self._dataloader_settings_resolved:
             return
         self._dataloader_settings_resolved = True
-        shapes = training_shapes(self.model_config, self.train_config)
-        height, width = max(shapes, key=lambda shape: shape[0] * shape[1])
+        height, width = collated_batch_shape(self.model_config, self.train_config)
         try:
             batch_size = self._resolve_batch_size()
         except RuntimeError:

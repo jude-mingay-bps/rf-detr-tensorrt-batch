@@ -23,6 +23,7 @@ from rfdetr.training.throughput import (
     TrainingOutOfMemoryError,
     allocator_advice,
     cast_floating_to_float32,
+    collated_batch_shape,
     compile_shape_count,
     exit_on_oom,
     is_cuda_oom,
@@ -140,6 +141,18 @@ class TestShapes:
     def test_single_shape_without_multi_scale(self) -> None:
         config = RFDETRMediumConfig(pretrain_weights=None, device="cpu")
         assert training_shapes(config, _train_config(multi_scale=False)) == [(config.resolution, config.resolution)]
+
+    def test_canvas_batches_are_collated_at_the_canvas(self) -> None:
+        """Multi-scale resizes a canvas batch on the device, so a worker never hands over more than the canvas."""
+        config = RFDETRMediumConfig(pretrain_weights=None, device="cpu")
+        train_config = _train_config(multi_scale=True, expanded_scales=True, canvas_shapes=[(736, 1280), (1280, 736)])
+        assert collated_batch_shape(config, train_config) == (736, 1280)
+        assert max(training_shapes(config, train_config), key=lambda shape: shape[0] * shape[1])[0] > 736
+
+    def test_square_batches_are_collated_at_up_to_the_largest_scale(self) -> None:
+        config = RFDETRMediumConfig(pretrain_weights=None, device="cpu")
+        train_config = _train_config(multi_scale=True)
+        assert collated_batch_shape(config, train_config) == training_shapes(config, train_config)[-1]
 
 
 class TestFloat32Loss:

@@ -530,6 +530,25 @@ def training_shapes(model_config: ModelConfig, train_config: TrainConfig) -> lis
     return sorted(shapes, key=lambda shape: (shape[0] * shape[1], shape))
 
 
+def collated_batch_shape(model_config: ModelConfig, train_config: TrainConfig) -> tuple[int, int]:
+    """Return the largest ``(height, width)`` of a collated training batch as a DataLoader worker hands it over.
+
+    Canvas training always collates at the canvas: multi-scale resizes the batch later, on the device. Square training
+    hands over batches of up to the largest shape of :func:`training_shapes`.
+
+    Args:
+        model_config: Architecture configuration (resolution, patch size, windows).
+        train_config: Training configuration (``multi_scale``, ``expanded_scales``, ``canvas_shapes``).
+
+    Returns:
+        The largest-area shape a worker returns.
+    """
+    if train_config.canvas_shapes:
+        canvases = [(int(canvas[0]), int(canvas[1])) for canvas in train_config.canvas_shapes]
+        return max(canvases, key=lambda shape: shape[0] * shape[1])
+    return training_shapes(model_config, train_config)[-1]
+
+
 def compile_shape_count(model_config: ModelConfig, train_config: TrainConfig) -> int:
     """Return how many distinct input shapes ``torch.compile`` with ``dynamic=False`` would have to specialise for."""
     return len(training_shapes(model_config, train_config))

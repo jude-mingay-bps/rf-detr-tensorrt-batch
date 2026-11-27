@@ -20,7 +20,6 @@ from rfdetr.datasets.canvas import (
     CanvasBatchSampler,
     CanvasRandomCrop,
     FitToCanvas,
-    canvas_fit_shapes,
     clip_boxes_to_original,
     dataset_image_sizes,
     eval_target_sizes,
@@ -205,14 +204,13 @@ class TestComputeMultiScaleShapes:
         assert shapes[0][0] >= 64
         assert all(w >= 64 for _, w in shapes)
 
-    def test_fit_shapes_without_multi_scale_are_the_canvases(self):
-        assert canvas_fit_shapes(CANVASES, multi_scale=False, expanded_scales=True, patch_size=16, num_windows=2) == (
-            CANVASES
-        )
-
-    def test_fit_shapes_with_multi_scale_are_the_largest_per_canvas(self):
-        fit = canvas_fit_shapes(CANVASES, multi_scale=True, expanded_scales=True, patch_size=16, num_windows=2)
-        assert fit == [(896, 1568), (1568, 896)]
+    @pytest.mark.parametrize(
+        "canvas_hw", [pytest.param(LANDSCAPE, id="landscape"), pytest.param(PORTRAIT, id="portrait")]
+    )
+    def test_the_canvas_is_one_of_its_own_shapes(self, canvas_hw):
+        """A step that draws this shape leaves a batch fitted to the canvas as it is."""
+        assert canvas_hw in compute_multi_scale_shapes(canvas_hw, expanded_scales=True, patch_size=16, num_windows=2)
+        assert canvas_hw in compute_multi_scale_shapes(canvas_hw, expanded_scales=False, patch_size=16, num_windows=2)
 
 
 class TestFitToCanvasPixels:
@@ -285,13 +283,6 @@ class TestFitToCanvasTarget:
         assert target["fit_scale"].tolist() == [1.0]
         assert target["canvas_index"].tolist() == [1]
         assert target["orig_size"].tolist() == [1280, 720]
-
-    def test_fit_to_larger_shape_than_canvas(self):
-        fit = FitToCanvas(CANVASES, fit_shapes=[(896, 1568), (1568, 896)])
-        out, target = fit(_noise_image(720, 1280), _target([[0, 0, 1280, 720]], 720, 1280))
-        assert out.size == (1568, 896)
-        assert target["size"].tolist() == [896, 1568]
-        assert target["fit_scale"].item() == pytest.approx(min(896 / 720, 1568 / 1280))
 
     def test_existing_canvas_index_is_respected(self):
         target = _target([[1, 1, 9, 9]], 720, 1280)
@@ -411,9 +402,7 @@ class TestMakeCanvasTransforms:
     """The pipeline builder wires crop, augmentation, fit and normalisation in the required order."""
 
     def test_val_pipeline_normalises_boxes_by_the_canvas(self):
-        transforms = make_canvas_transforms(
-            "val", CANVASES, multi_scale=False, expanded_scales=True, patch_size=16, num_windows=2
-        )
+        transforms = make_canvas_transforms("val", CANVASES)
         image = _noise_image(720, 1280)
         out, target = transforms(image, _target([[100, 100, 200, 240]], 720, 1280))
         assert out.shape == (3, 736, 1280)
@@ -421,17 +410,13 @@ class TestMakeCanvasTransforms:
         torch.testing.assert_close(target["boxes"][0], expected)
 
     def test_val_padding_is_about_zero_after_normalisation(self):
-        transforms = make_canvas_transforms(
-            "val", CANVASES, multi_scale=False, expanded_scales=True, patch_size=16, num_windows=2
-        )
+        transforms = make_canvas_transforms("val", CANVASES)
         out, _ = transforms(_noise_image(720, 1280), _target([], 720, 1280))
         assert out[:, 730:, :].abs().max() < 0.05
 
     @pytest.mark.parametrize("image_set", [pytest.param("val", id="val"), pytest.param("test", id="test")])
     def test_eval_splits_do_not_augment(self, image_set):
-        transforms = make_canvas_transforms(
-            image_set, CANVASES, multi_scale=False, expanded_scales=True, patch_size=16, num_windows=2
-        )
+        transforms = make_canvas_transforms(image_set, CANVASES)
         a, _ = transforms(_noise_image(720, 1280), _target([], 720, 1280))
         b, _ = transforms(_noise_image(720, 1280), _target([], 720, 1280))
         torch.testing.assert_close(a, b)
@@ -441,10 +426,6 @@ class TestMakeCanvasTransforms:
         transforms = make_canvas_transforms(
             "train",
             CANVASES,
-            multi_scale=False,
-            expanded_scales=True,
-            patch_size=16,
-            num_windows=2,
             aug_config={},
             scale_jitter=False,
         )
@@ -452,22 +433,25 @@ class TestMakeCanvasTransforms:
         assert out.shape == (3, 736, 1280)
         assert target["canvas_index"].tolist() == [0]
 
-    def test_train_multi_scale_targets_the_largest_shape(self):
+    @pytest.mark.parametrize(
+        "height,width,canvas_hw",
+        [
+            pytest.param(720, 1280, LANDSCAPE, id="landscape"),
+            pytest.param(1280, 720, PORTRAIT, id="portrait"),
+        ],
+    )
+    def test_train_pipeline_keeps_the_pixels_of_a_frame_that_fits(self, height, width, canvas_hw):
+        """The dataset never resamples a frame at fit scale 1.0; multi-scale resizes the batch, not the sample."""
         pytest.importorskip("albumentations")
-        transforms = make_canvas_transforms(
-            "train",
-            CANVASES,
-            multi_scale=True,
-            expanded_scales=True,
-            patch_size=16,
-            num_windows=2,
-            aug_config={},
-            scale_jitter=False,
-        )
-        landscape, _ = transforms(_noise_image(720, 1280), _target([], 720, 1280))
-        portrait, _ = transforms(_noise_image(1280, 720), _target([], 1280, 720))
-        assert landscape.shape == (3, 896, 1568)
-        assert portrait.shape == (3, 1568, 896)
+        transforms = make_canvas_transforms("train", CANVASES, aug_config={}, scale_jitter=False)
+        image = _noise_image(height, width)
+        out, target = transforms(image, _target([], height, width))
+        assert out.shape == (3, *canvas_hw)
+        assert target["fit_scale"].tolist() == [1.0]
+        mean = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)
+        std = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
+        source = torch.from_numpy(np.asarray(image)).permute(2, 0, 1).float() / 255.0
+        torch.testing.assert_close(out[:, :height, :width], (source - mean) / std)
 
     def test_train_fit_is_the_last_geometric_step(self):
         pytest.importorskip("albumentations")
@@ -475,10 +459,6 @@ class TestMakeCanvasTransforms:
         transforms = make_canvas_transforms(
             "train",
             CANVASES,
-            multi_scale=False,
-            expanded_scales=True,
-            patch_size=16,
-            num_windows=2,
             aug_config={"HorizontalFlip": {"p": 1.0}},
             scale_jitter=False,
         )
@@ -493,10 +473,6 @@ class TestMakeCanvasTransforms:
         transforms = make_canvas_transforms(
             "train",
             CANVASES,
-            multi_scale=False,
-            expanded_scales=True,
-            patch_size=16,
-            num_windows=2,
             aug_config={},
             scale_jitter=True,
         )
@@ -507,7 +483,7 @@ class TestMakeCanvasTransforms:
 
     def test_unknown_split_raises(self):
         with pytest.raises(ValueError, match="unknown"):
-            make_canvas_transforms("nope", CANVASES, multi_scale=False, expanded_scales=True, patch_size=16, num_windows=2)
+            make_canvas_transforms("nope", CANVASES)
 
 
 class TestDraftSize:
@@ -576,7 +552,9 @@ class TestCanvasBatchSampler:
             assert len(sampler) == len(list(sampler)), kwargs
 
     def test_batch_multiple_rounds_the_batch_count_up(self):
-        sampler = CanvasBatchSampler(self.GROUPS, batch_size=4, shuffle=True, seed=0, pad_partial=True, batch_multiple=4)
+        sampler = CanvasBatchSampler(
+            self.GROUPS, batch_size=4, shuffle=True, seed=0, pad_partial=True, batch_multiple=4
+        )
         assert len(sampler) % 4 == 0
         assert len(sampler) == 8
 
@@ -607,7 +585,9 @@ class TestCanvasBatchSampler:
         assert a == b
 
     def test_shuffle_mixes_groups_across_the_epoch(self):
-        orders = {tuple(self.GROUPS[b[0]] for b in CanvasBatchSampler(self.GROUPS, 4, shuffle=True, seed=s)) for s in range(8)}
+        orders = {
+            tuple(self.GROUPS[b[0]] for b in CanvasBatchSampler(self.GROUPS, 4, shuffle=True, seed=s)) for s in range(8)
+        }
         assert len(orders) > 1
 
     def test_no_shuffle_is_sequential_within_groups(self):
@@ -649,9 +629,7 @@ class TestEvalMapping:
             [100, 100, 200, 240]
         """
         height, width = image_hw
-        transforms = make_canvas_transforms(
-            "val", CANVASES, multi_scale=False, expanded_scales=True, patch_size=16, num_windows=2
-        )
+        transforms = make_canvas_transforms("val", CANVASES)
         _, target = transforms(_noise_image(height, width), _target([box_xyxy], height, width))
         logits = torch.full((1, 1, 2), -10.0)
         logits[0, 0, 1] = 10.0

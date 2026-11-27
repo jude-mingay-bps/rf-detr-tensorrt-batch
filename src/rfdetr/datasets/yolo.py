@@ -1087,10 +1087,6 @@ def build_roboflow_from_yolo(image_set: str, args: Any, resolution: int) -> Yolo
             transforms=make_canvas_transforms(
                 image_set,
                 canvas_shapes,
-                multi_scale=multi_scale,
-                expanded_scales=expanded_scales,
-                patch_size=patch_size,
-                num_windows=num_windows,
                 aug_config=aug_config,
                 scale_jitter=scale_jitter,
                 keypoint_flip_pairs=keypoint_flip_pairs,

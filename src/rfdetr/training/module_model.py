@@ -578,6 +578,10 @@ class RFDETRModelModule(LightningModule):
             # Use a step-local generator so the scale choice is deterministic and DDP-consistent
             # without reseeding the process-global RNG on every batch.
             scale = random.Random(step).choice(sizes)
+            if tc.canvas_shapes is not None and tuple(samples.tensors.shape[-2:]) == tuple(scale):
+                # The dataset fits every sample to its canvas, so a step that draws the canvas's own shape feeds
+                # the frames as they are: no resample at the shape the model is served at.
+                return
             with torch.no_grad():
                 samples.tensors = F.interpolate(samples.tensors, size=scale, mode="bilinear", align_corners=False)
                 samples.mask = (

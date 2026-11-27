@@ -37,6 +37,8 @@ The transforms work on whatever image the Albumentations list hands them; the po
   ``FitToCanvas`` follows. Use ``input_scale`` equal to the fit scale (1.0 for a canvas the frame fits at scale 1.0;
   ``canvas / frame`` otherwise). A pair ``(scale_x, scale_y)`` is accepted when the two axes differ (for example a
   1280x720 frame stretched to a square 896 input would be ``(0.7, 1.2444)`` if the transform ran before the resize).
+  The fit is to the canvas itself with or without multi-scale; the per-step batch resize (about 0.78 to 1.22 of the
+  canvas with the expanded scales) is not included.
 * Within ``aug_config`` put ``ZoomOut`` before ``SmallObjectCopyPaste`` and ``ObjectMotionBlur`` (so pasted and blurred
   objects keep their sharp or smeared look instead of being resampled) and after any crop. Photometric transforms may
   follow. Random flips may go anywhere.
@@ -121,7 +123,10 @@ def _intersection(box: np.ndarray, others: np.ndarray) -> np.ndarray:
 
 
 def _make_classes() -> dict[str, type]:
-    """Build the transform classes. Deferred so importing this module never requires Albumentations."""
+    """Build the transform classes.
+
+    Deferred so importing this module never requires Albumentations.
+    """
     if alb is None or cv2 is None:
         raise ImportError(
             "Object-aware augmentations require the optional augmentation extra. "

@@ -230,7 +230,7 @@ uv run twine check --strict dist/*
 
 **Rectangular ("canvas") training:**
 
-- `TrainConfig.canvas_shapes` (`None` = square training, unchanged). Logic lives in `src/rfdetr/datasets/canvas.py` (`fit_scale`, `FitToCanvas`, `CanvasRandomCrop`, `CanvasBatchSampler`, `eval_target_sizes`); the pipeline is `make_canvas_transforms` in `datasets/coco.py`. Canvas targets carry `size` (fitted shape), `fit_scale` and `canvas_index`; evaluation must map boxes back with `eval_target_sizes` + `clip_boxes_to_original`, never a plain multiply by `orig_size`. Albumentations backend, single device, detection only.
+- `TrainConfig.canvas_shapes` (`None` = square training, unchanged). Logic lives in `src/rfdetr/datasets/canvas.py` (`fit_scale`, `FitToCanvas`, `CanvasRandomCrop`, `CanvasBatchSampler`, `eval_target_sizes`); the pipeline is `make_canvas_transforms` in `datasets/coco.py`. Canvas targets carry `size` (fitted shape), `fit_scale` and `canvas_index`; evaluation must map boxes back with `eval_target_sizes` + `clip_boxes_to_original`, never a plain multiply by `orig_size`. Albumentations backend, single device, detection only. The dataset always fits to the canvas itself, also with `multi_scale`: the per-step resize is `on_train_batch_start`'s, and it must leave the batch untouched on a step that draws the canvas's own shape, so a frame that fits at scale 1.0 is trained on unresampled pixels. Do not fit to a larger shape in the dataset and shrink the batch afterwards.
 
 **Training throughput:**
 
