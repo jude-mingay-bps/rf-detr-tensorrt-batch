@@ -22,7 +22,7 @@ Class selection
 ``class_ids`` and ``floor_class_ids`` are compared with the label ids that :class:`~rfdetr.datasets.transforms.
 AlbumentationsWrapper` passes in ``category_ids``, which are the values of ``target["labels"]``. With the Roboflow COCO
 path (``remap_category_ids=True``) these are contiguous indices into the category list left after unannotated grouping
-categories are dropped (for the ``cone, football, tall_cone, shoe, ...`` export: cone 0, football 1, tall_cone 2). On
+categories are dropped (for an export whose annotated categories are ``a, b, c`` they are 0, 1 and 2). On
 the plain COCO path they are the raw ``category_id`` values.
 
 Pipeline position
@@ -181,13 +181,12 @@ def _make_classes() -> dict[str, type]:
         The frame is downscaled with ``cv2.INTER_AREA`` (antialiased). It is placed at a random offset inside the
         original-size frame (not pinned to a corner). The surround is built from the image itself: the shrunk frame is
         reflect-padded to full size, blurred with a Gaussian of ``surround_blur`` times the long side (so mirrored
-        objects melt into colour blobs and cannot be mistaken for unlabelled cones), and the frame is composited over it
-        with a ``feather_px`` ramp, so there is no hard rectangle edge.
+        objects melt into colour blobs and cannot be mistaken for unlabelled objects), and the frame is composited over
+        it with a ``feather_px`` ramp, so there is no hard rectangle edge.
 
-        Difference from the held-out stress set (``stress_build.distance_scale``): that function puts the shrunk image
-        in the top-left corner of a canvas filled with one flat colour (``FILL_RGB``) with a hard edge. Here the
-        offset is random, the surround is a blurred reflection of the frame and the seam is feathered, so a model is
-        not trained on the artefact it is later scored on.
+        A plain zoom-out puts the shrunk image in a corner of a canvas filled with one flat colour, with a hard edge.
+        A held-out robustness set is often built that way, and a model trained on the same artefact would be flattered
+        by it. Here the offset is random, the surround is a blurred reflection of the frame and the seam is feathered.
 
         Args:
             scale_range: ``(low, high)`` of the shrink factor, ``0 < low <= high <= 1``.
