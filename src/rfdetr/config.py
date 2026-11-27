@@ -1315,8 +1315,9 @@ class TrainConfig(BaseConfig):
     prefetch_factor: int | None = None
     pack_targets: bool = True
     # --- Throughput (see rfdetr.training.throughput and rfdetr.training.benchmark) ---
-    # Auto-batch probe fills the GPU until the measured peak reserved memory is this fraction of total device
-    # memory (EMA, optimizer state and allocator fragmentation included in the measurement), instead of scaling the
+    # Auto-batch probe fills the GPU until the measured peak reserved memory, plus what other processes and the CUDA
+    # context already hold on the device, is this fraction of total device memory (EMA, optimizer state and
+    # allocator fragmentation included in the measurement), instead of scaling the
     # largest batch that merely fits by fixed margins. None restores the older fixed-margin behaviour
     # (safety margin 0.9 and ``auto_batch_ema_headroom``). Only used when batch_size="auto".
     auto_batch_memory_fraction: float | None = 0.88

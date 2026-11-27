@@ -59,6 +59,7 @@ class AutoBatchResult:
     effective_batch_size: int
     device_name: str
     peak_memory_bytes: int | None = None
+    other_memory_bytes: int | None = None
     total_memory_bytes: int | None = None
     memory_fraction: float | None = None
     probe_shape: Any = None
@@ -74,6 +75,7 @@ class AutoBatchResult:
             "effective_batch_size": self.effective_batch_size,
             "device_name": self.device_name,
             "peak_memory_bytes": self.peak_memory_bytes,
+            "other_memory_bytes": self.other_memory_bytes,
             "total_memory_bytes": self.total_memory_bytes,
             "memory_fraction": self.memory_fraction,
             "peak_fraction": (
@@ -93,14 +95,17 @@ class ProbeReport:
 
     Attributes:
         total_bytes: Total device memory.
-        fraction: The allowed fraction of ``total_bytes`` for the peak reserved memory.
+        fraction: The allowed fraction of ``total_bytes`` for the peak reserved memory plus ``other_bytes``.
         chosen_peak_bytes: Peak reserved memory measured at the chosen batch size.
-        attempts: One entry per probed batch size: ``batch``, ``ok`` (no out-of-memory), ``peak_bytes``, ``fits``.
+        chosen_other_bytes: Device memory in use outside this process's allocator, measured at the chosen batch size.
+        attempts: One entry per probed batch size: ``batch``, ``ok`` (no out-of-memory), ``peak_bytes``,
+            ``other_bytes``, ``fits``.
     """
 
     total_bytes: int | None = None
     fraction: float | None = None
     chosen_peak_bytes: int | None = None
+    chosen_other_bytes: int | None = None
     attempts: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -400,8 +405,9 @@ def probe_max_micro_batch(
     """Find the largest per-device batch size that fits in memory for one train step.
 
     With ``memory_reporter`` and ``memory_fraction`` the search is also bounded by measured memory: a candidate counts
-    as fitting only when its step ran without out-of-memory *and* the peak reserved memory it needed
-    is at most ``memory_fraction`` of the device total. The returned size is then the largest fitting one, without
+    as fitting only when its step ran without out-of-memory *and* the peak reserved memory it needed, plus the device
+    memory in use outside this process's allocator (other processes, the CUDA context), is at most
+    ``memory_fraction`` of the device total. The returned size is then the largest fitting one, without
     ``safety_margin`` (the fraction is the margin). ``report`` receives the attempts and the chosen peak.
 
     Uses exponential search (1, 2, 4, ...) up to the first failure, then binary search between the last successful size
@@ -520,13 +526,17 @@ def probe_max_micro_batch(
                 return ok
             reporter = cast("MemoryReporter", memory_reporter)
             peak = reporter.peak_bytes() if ok else None
+            other = reporter.other_bytes() if ok else None
             total = reporter.total_bytes()
-            fits = ok and (not enforce_fraction or peak <= cast("float", memory_fraction) * total)
+            in_use = (peak or 0) + (other or 0)
+            fits = ok and (not enforce_fraction or in_use <= cast("float", memory_fraction) * total)
             if report is not None:
                 report.total_bytes, report.fraction = total, memory_fraction
-                report.attempts.append({"batch": candidate_size, "ok": ok, "peak_bytes": peak, "fits": fits})
+                report.attempts.append(
+                    {"batch": candidate_size, "ok": ok, "peak_bytes": peak, "other_bytes": other, "fits": fits}
+                )
                 if fits and enforce_fraction:
-                    report.chosen_peak_bytes = peak
+                    report.chosen_peak_bytes, report.chosen_other_bytes = peak, other
             return fits
 
         # shadow_optimizer.step() allocates AdamW's exp_avg/exp_avg_sq state lazily, on its first-ever
@@ -577,10 +587,10 @@ def probe_max_micro_batch(
         # safe_micro_batch <= lower_ok always, since safety_margin <= 1.0.
         if bounded:
             if report is not None and lower_ok == 1:
-                # Batch 1 itself may exceed the fraction; report the peak seen for it.
-                report.chosen_peak_bytes = next(
-                    (a["peak_bytes"] for a in reversed(report.attempts) if a["batch"] == 1 and a["ok"]), None
-                )
+                # Batch 1 itself may exceed the fraction; report the memory seen for it.
+                last_ok = next((a for a in reversed(report.attempts) if a["batch"] == 1 and a["ok"]), {})
+                report.chosen_peak_bytes = last_ok.get("peak_bytes")
+                report.chosen_other_bytes = last_ok.get("other_bytes")
             return lower_ok
         safe_micro_batch = max(1, math.floor(lower_ok * safety_margin))
         return safe_micro_batch
@@ -676,7 +686,8 @@ def probe_eval_batch(
 
     Evaluation runs under ``no_grad`` in eval mode, so the cost is the forward activations. During validation the
     optimizer state, gradients and EMA copy of training are also resident; ``training_state_bytes`` accounts for what
-    this probe does not itself hold, so the sum stays at most ``memory_fraction`` of the device.
+    this probe does not itself hold, and the memory in use outside this process's allocator is counted too, so the
+    sum stays at most ``memory_fraction`` of the device.
 
     Args:
         model: Model to run (restored to its previous train/eval mode afterwards).
@@ -717,7 +728,7 @@ def probe_eval_batch(
                 torch.cuda.empty_cache()
                 return False
             raise
-        return memory_reporter.peak_bytes() <= budget
+        return memory_reporter.peak_bytes() + memory_reporter.other_bytes() <= budget
 
     try:
         best = 1
@@ -929,11 +940,13 @@ def resolve_auto_batch_config(
 
     if memory_fraction is not None and probe_report.chosen_peak_bytes is not None and probe_report.total_bytes:
         logger.info(
-            "[auto-batch] chose batch %s: peak reserved %.1f GiB of %.1f GiB (%.1f%%, limit %.0f%%)",
+            "[auto-batch] chose batch %s: peak reserved %.1f GiB plus %.1f GiB in use elsewhere, of %.1f GiB "
+            "(%.1f%%, limit %.0f%%)",
             safe_micro_batch,
             probe_report.chosen_peak_bytes / 2**30,
+            (probe_report.chosen_other_bytes or 0) / 2**30,
             probe_report.total_bytes / 2**30,
-            100 * probe_report.chosen_peak_bytes / probe_report.total_bytes,
+            100 * (probe_report.chosen_peak_bytes + (probe_report.chosen_other_bytes or 0)) / probe_report.total_bytes,
             100 * memory_fraction,
         )
     eval_batch_size = None
@@ -956,6 +969,7 @@ def resolve_auto_batch_config(
         effective_batch_size=effective_batch_size_per_device,
         device_name=device_name,
         peak_memory_bytes=probe_report.chosen_peak_bytes,
+        other_memory_bytes=probe_report.chosen_other_bytes,
         total_memory_bytes=probe_report.total_bytes,
         memory_fraction=float(memory_fraction) if memory_fraction is not None else None,
         probe_shape=probe_resolution,

@@ -153,6 +153,13 @@ class MemoryReporter(Protocol):
     def total_bytes(self) -> int:
         """Return the total device memory in bytes."""
 
+    def other_bytes(self) -> int:
+        """Return the device memory in use that this process's allocator does not hold.
+
+        That is other processes on the device plus this process's own CUDA context. It counts against the budget: a
+        batch that fits an empty device does not fit one a desktop or a second job already uses.
+        """
+
     def reset_peak(self) -> None:
         """Release cached blocks and restart peak tracking."""
 
@@ -176,6 +183,11 @@ class CudaMemoryReporter:
     def total_bytes(self) -> int:
         """Return the total memory of the device."""
         return int(torch.cuda.get_device_properties(self._device).total_memory)
+
+    def other_bytes(self) -> int:
+        """Return what the driver reports as used on the device, less what this process's allocator has reserved."""
+        free, total = torch.cuda.mem_get_info(self._device)
+        return max(0, int(total) - int(free) - int(torch.cuda.memory_reserved(self._device)))
 
     def reset_peak(self) -> None:
         """Empty the cache so the next peak counts only what the next step needs, then reset the counters."""

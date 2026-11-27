@@ -23,11 +23,14 @@ TOTAL = 96 * GIB
 class _FakeReporter:
     """Peak memory = base + per_item * (last batch size set by the fake step)."""
 
-    def __init__(self, base: float = 6 * GIB, per_item: float = 1.5 * GIB) -> None:
-        self.base, self.per_item, self.batch = base, per_item, 0
+    def __init__(self, base: float = 6 * GIB, per_item: float = 1.5 * GIB, other: float = 0) -> None:
+        self.base, self.per_item, self.batch, self.other = base, per_item, 0, other
 
     def total_bytes(self) -> int:
         return TOTAL
+
+    def other_bytes(self) -> int:
+        return int(self.other)
 
     def reset_peak(self) -> None:
         pass
@@ -96,6 +99,18 @@ class TestPeakBoundedSearch:
     def test_batch_one_over_the_fraction_is_still_returned(self) -> None:
         assert _search(_FakeReporter(base=90 * GIB), 0.88) == 1
 
+    def test_memory_in_use_elsewhere_lowers_the_batch(self) -> None:
+        # budget 84.48 GiB less 12 GiB held by another process; peak(b) = 6 + 1.5 b  ->  b <= 44.3
+        assert _search(_FakeReporter(other=12 * GIB), 0.88) == 44
+
+    def test_report_records_the_memory_in_use_elsewhere(self) -> None:
+        report = ProbeReport()
+        chosen = _search(_FakeReporter(other=12 * GIB), 0.88, report=report)
+        assert report.chosen_other_bytes == 12 * GIB
+        assert report.chosen_peak_bytes + report.chosen_other_bytes <= 0.88 * TOTAL
+        assert all(a["other_bytes"] == 12 * GIB for a in report.attempts if a["ok"])
+        assert any(a["batch"] == chosen + 1 and not a["fits"] for a in report.attempts)
+
 
 class TestEvalBatchProbe:
     @staticmethod
@@ -136,6 +151,11 @@ class TestEvalBatchProbe:
 
     def test_cap_is_respected(self) -> None:
         assert self._run(_FakeReporter(per_item=0.01 * GIB), 0, max_batch=64) == 64
+
+    def test_memory_in_use_elsewhere_reduces_the_batch(self) -> None:
+        free = self._run(_FakeReporter(per_item=1 * GIB), 0)
+        shared = self._run(_FakeReporter(per_item=1 * GIB, other=10 * GIB), 0)
+        assert shared == free - 10
 
 
 class TestResolveRecordsTheChoice:

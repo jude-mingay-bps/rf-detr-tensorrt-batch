@@ -231,7 +231,7 @@ uv run twine check --strict dist/*
 **Training throughput:**
 
 - Helpers live in `src/rfdetr/training/throughput.py` (out-of-memory exception `TrainingOutOfMemoryError` and exit code 75, dataloader and `/dev/shm` sizing, allocator advice, shape enumeration). `RFDETR.train` wraps `trainer.fit` in `oom_guard`, and the `rfdetr` CLI exits with `OOM_EXIT_CODE` on a raw CUDA out-of-memory error.
-- `batch_size="auto"` fills the GPU until the measured peak reserved memory is `TrainConfig.auto_batch_memory_fraction` (default 0.88) of device memory, at the largest shape training feeds, and writes `auto_batch.json` to `output_dir`. `None` restores the older fixed margins. An explicit integer `batch_size` skips the probe, so experiment arms can share one batch size.
+- `batch_size="auto"` fills the GPU until the measured peak reserved memory, plus what other processes and the CUDA context hold on the device, is `TrainConfig.auto_batch_memory_fraction` (default 0.88) of device memory, at the largest shape training feeds, and writes `auto_batch.json` to `output_dir`. `None` restores the older fixed margins. An explicit integer `batch_size` skips the probe, so experiment arms can share one batch size.
 - Switches that change speed or numerics default to off (`cudnn_benchmark`, `channels_last`, `compile_with_multi_scale`, `float32_loss`, `exclude_norm_bias_from_weight_decay`). Measure them with `python -m rfdetr.training.benchmark` before turning any on.
 - `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` must be set in the process environment before the first CUDA allocation; setting it from Python later has no effect.
 
