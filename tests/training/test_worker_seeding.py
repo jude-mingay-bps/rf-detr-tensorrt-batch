@@ -64,6 +64,28 @@ class TestReseedAlbumentations:
     def test_object_without_transforms_is_left_alone(self) -> None:
         assert _reseed_albumentations(object(), 1) == 0
 
+    def test_consecutive_worker_seeds_share_no_pipeline_seed(self) -> None:
+        """PyTorch gives workers consecutive seeds; no pipeline of one worker may get a seed of the next worker."""
+        seeds_per_worker = []
+        for worker_seed in (1000, 1001, 1002):
+            pipelines = [_RecordingCompose() for _ in range(4)]
+            assert _reseed_albumentations(pipelines, worker_seed) == 4
+            seeds_per_worker.append([pipeline.seed for pipeline in pipelines])
+        flat = [seed for seeds in seeds_per_worker for seed in seeds]
+        assert len(set(flat)) == len(flat)
+
+
+class _RecordingCompose:
+    """Stands in for an Albumentations ``Compose``: records the seed it is given."""
+
+    transforms: tuple = ()
+
+    def __init__(self) -> None:
+        self.seed: int | None = None
+
+    def set_random_seed(self, seed: int) -> None:
+        self.seed = seed
+
 
 class TestWorkerStreams:
     """With real DataLoader workers the stream follows the run seed, and workers do not repeat each other."""

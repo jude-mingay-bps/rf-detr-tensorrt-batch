@@ -10,6 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+import numpy as np
 import torch
 import torch.utils.data
 from pytorch_lightning import LightningDataModule
@@ -54,8 +55,6 @@ def _worker_init_fn(worker_id: int) -> None:
     """
     import random
 
-    import numpy as np
-
     seed = torch.initial_seed() % (2**32)
     np.random.seed(seed)
     random.seed(seed)
@@ -94,7 +93,9 @@ def _reseed_albumentations(root: Any, seed: int) -> int:
             continue
         seen.add(id(node))
         if callable(getattr(node, "set_random_seed", None)) and hasattr(node, "transforms"):
-            node.set_random_seed((seed + count) % (2**32))
+            # Mixed, not ``seed + count``: PyTorch worker seeds are consecutive integers, so an offset would give
+            # worker 0's second pipeline the seed of worker 1's first.
+            node.set_random_seed(int(np.random.SeedSequence([seed, count]).generate_state(1)[0]))
             count += 1
             continue
         if isinstance(node, (list, tuple)):
