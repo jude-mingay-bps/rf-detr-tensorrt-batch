@@ -224,6 +224,10 @@ uv run twine check --strict dist/*
 - Custom non-empty `aug_config` values on the CPU path use Albumentations and require `rfdetr[augment]`.
 - `augmentation_backend="auto"` resolves to Kornia when CUDA and Kornia are available, falling back to CPU otherwise; `augmentation_backend="gpu"` pins Kornia and requires `rfdetr[augment]`.
 
+**Object-aware augmentations:**
+
+- `src/rfdetr/datasets/object_aug.py` holds `ZoomOut`, `ObjectMotionBlur` and `SmallObjectCopyPaste` (Albumentations backend, detection only, off unless named in `aug_config`). Class ids are the wrapper's label ids (`target["labels"]`). Square mode runs `aug_config` after the resize (`input_scale=1.0`); canvas mode runs it before `FitToCanvas` (`input_scale` = fit scale). All randomness must come from `self.random_generator`, never global `random`/`numpy.random`. `{"BboxParams": {"min_visibility": x}}` in `aug_config` sets the box filter; `TrainConfig.aug_off_names` + `aug_off_last_epochs` switch entries off for the last epochs.
+
 **Rectangular ("canvas") training:**
 
 - `TrainConfig.canvas_shapes` (`None` = square training, unchanged). Logic lives in `src/rfdetr/datasets/canvas.py` (`fit_scale`, `FitToCanvas`, `CanvasRandomCrop`, `CanvasBatchSampler`, `eval_target_sizes`); the pipeline is `make_canvas_transforms` in `datasets/coco.py`. Canvas targets carry `size` (fitted shape), `fit_scale` and `canvas_index`; evaluation must map boxes back with `eval_target_sizes` + `clip_boxes_to_original`, never a plain multiply by `orig_size`. Albumentations backend, single device, detection only.
