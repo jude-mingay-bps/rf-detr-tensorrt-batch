@@ -40,6 +40,7 @@ from rfdetr.datasets._aug_utils import (
     IMAGE_LEVEL_TARGET_FIELDS,
     filter_keypoint_hflip_augmentations,
 )
+from rfdetr.datasets.object_aug import OBJECT_AUG_NAMES, object_aug_classes
 from rfdetr.utilities.box_ops import box_xyxy_to_cxcywh
 from rfdetr.utilities.logger import get_logger
 
@@ -147,7 +148,10 @@ GEOMETRIC_TRANSFORMS = {
     # Padding and symmetry
     "PadIfNeeded",
     "Pad",
-} | HFLIP_TRANSFORM_NAMES
+} | HFLIP_TRANSFORM_NAMES | OBJECT_AUG_NAMES  # object-aware transforms edit the boxes (see object_aug.py)
+
+# Pseudo-entry in an ``aug_config`` that configures the box filter of every wrapper built from that config.
+BBOX_PARAMS_ENTRY = "BboxParams"
 
 # Albumentations container/meta transforms that hold nested transforms
 ALBUMENTATIONS_CONTAINERS = frozenset({"OneOf", "SomeOf", "Sequential"})
@@ -285,7 +289,12 @@ def _build_albu_transform(name: str, params: dict[str, Any]) -> alb.BasicTransfo
             raise ValueError(f"Unknown Albumentations container: {name!r}")
         return container_cls(transforms=nested_transforms, **other_params)
 
-    aug_cls = _capped_longest_max_size_cls() if name == _CAPPED_LONGEST_MAX_SIZE_NAME else getattr(alb, name, None)
+    if name in OBJECT_AUG_NAMES:
+        aug_cls = object_aug_classes()[name]
+    elif name == _CAPPED_LONGEST_MAX_SIZE_NAME:
+        aug_cls = _capped_longest_max_size_cls()
+    else:
+        aug_cls = getattr(alb, name, None)
     if aug_cls is None:
         raise ValueError(f"Unknown Albumentations transform: {name!r}")
     return aug_cls(**_normalize_albu_params(name, params, aug_cls))
@@ -417,6 +426,8 @@ class AlbumentationsWrapper:
             An empty list ``[]`` marks a keypoint pipeline without semantic flip
             pairs, so horizontal-flip transforms should have been stripped from
             config before this point.
+        min_visibility: Boxes of a geometric transform are kept only if at least this fraction of their area
+            survives clipping. ``0.0`` (default) keeps every box with any area left.
 
     Examples:
         >>> from albumentations import GaussianBlur, HorizontalFlip
@@ -437,7 +448,12 @@ class AlbumentationsWrapper:
         ImportError: If Albumentations is not installed.
     """
 
-    def __init__(self, transform: alb.BasicTransform, keypoint_flip_pairs: list[int] | None = None) -> None:
+    def __init__(
+        self,
+        transform: alb.BasicTransform,
+        keypoint_flip_pairs: list[int] | None = None,
+        min_visibility: float = 0.0,
+    ) -> None:
         if alb is None:
             raise ImportError(
                 "Custom Albumentations augmentations require the optional augmentation extra. "
@@ -463,7 +479,7 @@ class AlbumentationsWrapper:
                 bbox_params=alb.BboxParams(
                     format="pascal_voc",  # Boxes are in (x1, y1, x2, y2) format
                     label_fields=["category_ids", "idxs"],  # Track labels and indices for per-instance field sync
-                    min_visibility=0.0,  # Remove boxes with zero visibility/area after transformation
+                    min_visibility=min_visibility,  # 0.0 (default) only drops boxes with no area left
                     clip=True,  # Clip box coordinates to image boundaries after transformation
                 ),
                 keypoint_params=alb.KeypointParams(
@@ -1019,6 +1035,22 @@ class AlbumentationsWrapper:
         else:
             raise TypeError(f"config_dict must be a dictionary or list, got {type(config_dict)}")
 
+        # ``{"BboxParams": {"min_visibility": 0.3}}`` sets the box filter of every wrapper built below; it is not a
+        # transform. Absent, the filter is unchanged (``min_visibility=0.0``).
+        min_visibility = 0.0
+        remaining = []
+        for entry in entries:
+            if isinstance(entry, dict) and len(entry) == 1 and BBOX_PARAMS_ENTRY in entry:
+                box_params = entry[BBOX_PARAMS_ENTRY]
+                if not isinstance(box_params, dict) or set(box_params) - {"min_visibility"}:
+                    raise ValueError(f"{BBOX_PARAMS_ENTRY} accepts only 'min_visibility', got {box_params!r}")
+                min_visibility = float(box_params.get("min_visibility", 0.0))
+                if not 0.0 <= min_visibility <= 1.0:
+                    raise ValueError(f"min_visibility must be in [0, 1], got {min_visibility}")
+                continue
+            remaining.append(entry)
+        entries = remaining
+
         if not entries:
             if not original_config_empty:
                 return []
@@ -1055,7 +1087,10 @@ class AlbumentationsWrapper:
 
             try:
                 transform = _build_albu_transform(aug_name, params)
-                transforms.append(AlbumentationsWrapper(transform, keypoint_flip_pairs=keypoint_flip_pairs))
+                transforms.append(AlbumentationsWrapper(
+                        transform, keypoint_flip_pairs=keypoint_flip_pairs, min_visibility=min_visibility
+                    )
+                )
             except Exception as e:
                 if strict:
                     raise RuntimeError(f"Failed to build required transform {aug_name!r}: {e}") from e
