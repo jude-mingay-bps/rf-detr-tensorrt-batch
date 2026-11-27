@@ -21,6 +21,14 @@ from rfdetr.datasets import build_dataset
 from rfdetr.datasets.aug_configs import AUG_CONFIG
 from rfdetr.datasets.canvas import CanvasBatchSampler, dataset_image_sizes, route_canvas, validate_canvas_config
 from rfdetr.datasets.yolo import YoloSplitUnavailableError
+from rfdetr.training.throughput import (
+    effective_cpu_count,
+    read_available_host_bytes,
+    read_shm_bytes,
+    recommend_dataloader_settings,
+    training_shapes,
+    warn_if_small_shm,
+)
 from rfdetr.utilities.box_ops import box_xyxy_to_cxcywh
 from rfdetr.utilities.logger import get_logger
 from rfdetr.utilities.tensors import PackedTargets, make_collate_fn
@@ -51,6 +59,50 @@ def _worker_init_fn(worker_id: int) -> None:
     seed = torch.initial_seed() % (2**32)
     np.random.seed(seed)
     random.seed(seed)
+    worker_info = torch.utils.data.get_worker_info()
+    if worker_info is not None:
+        _reseed_albumentations(worker_info.dataset, seed)
+
+
+_DATASET_CHILD_ATTRIBUTES = ("_dataset", "dataset", "datasets", "_transforms", "transforms", "transform")
+
+
+def _reseed_albumentations(root: Any, seed: int) -> int:
+    """Reseed every Albumentations ``Compose`` reachable from ``root`` and return how many were reseeded.
+
+    Albumentations keeps its own random generators inside each ``Compose``, seeded from the operating system when the
+    pipeline is built. DataLoader workers are forked after that, so every worker would otherwise replay the same
+    augmentation stream, and no run seed could reproduce it. Each ``Compose`` found gets a distinct seed derived from
+    the worker's seed, so a run seed fixes the stream of every worker and workers differ from one another.
+
+    A ``Compose`` is recognised by duck typing (``set_random_seed`` and ``transforms``), so no Albumentations import is
+    needed and the optional dependency stays optional.
+
+    Args:
+        root: The worker's dataset, or any object holding transforms.
+        seed: The worker seed (``torch.initial_seed() % 2**32``).
+
+    Returns:
+        Number of ``Compose`` objects reseeded.
+    """
+    count = 0
+    seen: set[int] = set()
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node is None or id(node) in seen:
+            continue
+        seen.add(id(node))
+        if callable(getattr(node, "set_random_seed", None)) and hasattr(node, "transforms"):
+            node.set_random_seed((seed + count) % (2**32))
+            count += 1
+            continue
+        if isinstance(node, (list, tuple)):
+            stack.extend(node)
+            continue
+        for name in _DATASET_CHILD_ATTRIBUTES:
+            stack.append(getattr(node, name, None))
+    return count
 
 
 def _has_cuda_device() -> bool:
@@ -173,7 +225,12 @@ class RFDETRDataModule(LightningDataModule):
         # setup("fit") calls (e.g. during validation loops in some PTL strategies).
         self._kornia_setup_done: bool = False
 
-        self._num_workers: int = self.train_config.num_workers
+        self._auto_workers: bool = self.train_config.num_workers == "auto"
+        # Resolved from the CPU count and shared-memory budget on first use when num_workers="auto"
+        # (see _apply_dataloader_recommendation); 0 until then.
+        self._num_workers: int = 0 if self._auto_workers else int(self.train_config.num_workers)
+        self._eval_num_workers: int = self._num_workers
+        self._dataloader_settings_resolved: bool = False
 
         # Use the fork-safe DEVICE constant instead of torch.cuda.is_available(),
         # which creates a CUDA driver context that breaks fork-based DDP.
@@ -360,6 +417,58 @@ class RFDETRDataModule(LightningDataModule):
             raise RuntimeError(f"{split} dataset was not built; call setup({split!r}) before requesting a dataloader.")
         return dataset
 
+    def _apply_dataloader_recommendation(self) -> None:
+        """Resolve ``num_workers="auto"`` and warn about a too-small ``/dev/shm`` (once, on first dataloader build).
+
+        With ``"auto"`` the workers and prefetch depth come from
+        :func:`~rfdetr.training.throughput.recommend_dataloader_settings` (CPU count, batch bytes, ``/dev/shm`` and host
+        memory); an explicit ``prefetch_factor`` or ``persistent_workers`` in the config still wins. With explicit
+        numbers nothing changes except the shared-memory warning.
+        """
+        if self._dataloader_settings_resolved:
+            return
+        self._dataloader_settings_resolved = True
+        shapes = training_shapes(self.model_config, self.train_config)
+        height, width = max(shapes, key=lambda shape: shape[0] * shape[1])
+        try:
+            batch_size = self._resolve_batch_size()
+        except RuntimeError:
+            return
+        recommendation = recommend_dataloader_settings(
+            cpu_count=effective_cpu_count(),
+            batch_size=batch_size,
+            height=height,
+            width=width,
+            channels=self.model_config.num_channels,
+            shm_bytes=read_shm_bytes(),
+            host_bytes=read_available_host_bytes(),
+        )
+        if self._auto_workers:
+            self._num_workers = recommendation.num_workers
+            self._eval_num_workers = recommendation.eval_num_workers
+            self._prefetch_factor = (
+                self.train_config.prefetch_factor
+                if self.train_config.prefetch_factor is not None
+                else recommendation.prefetch_factor
+            )
+            self._persistent_workers = (
+                True if self.train_config.persistent_workers is None else bool(self.train_config.persistent_workers)
+            )
+            logger.info(
+                "[dataloader] num_workers='auto' -> workers=%d eval_workers=%d prefetch=%d (queues up to %.1f GiB). %s",
+                self._num_workers,
+                self._eval_num_workers,
+                self._prefetch_factor,
+                recommendation.in_flight_bytes / 2**30,
+                " ".join(recommendation.notes),
+            )
+        warn_if_small_shm(
+            num_workers=self._num_workers,
+            prefetch_factor=self._prefetch_factor,
+            batch_bytes=recommendation.batch_bytes,
+            shm_bytes=read_shm_bytes(),
+        )
+
     def train_dataloader(self) -> DataLoader[Any]:
         """Return the training DataLoader.
 
@@ -375,6 +484,7 @@ class RFDETRDataModule(LightningDataModule):
         """
         dataset: torch.utils.data.Dataset[Any] = self._require_dataset(self._dataset_train, "fit")
         batch_size = self._resolve_batch_size()
+        self._apply_dataloader_recommendation()
         effective_batch_size = batch_size * self.train_config.grad_accum_steps
         num_workers = self._num_workers
 
@@ -480,6 +590,7 @@ class RFDETRDataModule(LightningDataModule):
             (the default), its collated batches contain ``PackedTargets`` for losslessly packable target batches.
         """
         dataset = self._require_dataset(self._dataset_val, "validate")
+        self._apply_dataloader_recommendation()
         if self.train_config.canvas_shapes is not None:
             return self._canvas_dataloader(dataset, self._resolve_eval_batch_size(), shuffle=False)
         return DataLoader(
@@ -488,7 +599,7 @@ class RFDETRDataModule(LightningDataModule):
             sampler=torch.utils.data.SequentialSampler(dataset),  # type: ignore[arg-type]
             drop_last=False,
             collate_fn=self._collate_fn,
-            num_workers=self._num_workers,
+            num_workers=self._eval_num_workers,
             pin_memory=self._pin_memory,
             persistent_workers=self._persistent_workers,
             prefetch_factor=self._prefetch_factor,

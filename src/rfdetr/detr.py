@@ -42,6 +42,7 @@ from rfdetr.datasets.coco import annotated_category_ids, filter_parent_categorie
 from rfdetr.datasets.yolo import REQUIRED_YOLO_YAML_FILES, is_valid_yolo_dataset
 from rfdetr.inference import ModelContext, _build_model_context
 from rfdetr.models.backbone.dinov2 import DinoV2
+from rfdetr.training.throughput import allocator_advice, oom_guard
 from rfdetr.utilities.distributed import is_main_process
 from rfdetr.utilities.keypoints import _is_bg_first_schema, precision_cholesky_to_pixel_covariance
 from rfdetr.utilities.logger import get_logger
@@ -416,6 +417,14 @@ def _prepare_run_config(
         )
         config.batch_size = auto_batch.safe_micro_batch
         config.grad_accum_steps = auto_batch.recommended_grad_accum_steps
+        if getattr(config, "eval_batch_size", 0) is None and getattr(auto_batch, "eval_batch_size", None) is not None:
+            config.eval_batch_size = auto_batch.eval_batch_size
+        _write_auto_batch_record(getattr(config, "output_dir", None), auto_batch)
+        _allocator_note = allocator_advice()
+        if _allocator_note is not None and (
+            getattr(config, "multi_scale", False) or getattr(config, "canvas_shapes", None)
+        ):
+            logger.warning(_allocator_note)
         logger.info(
             "[auto-batch] resolved train config: batch_size=%s grad_accum_steps=%s effective_batch_size=%s",
             config.batch_size,
@@ -424,6 +433,18 @@ def _prepare_run_config(
         )
     detector.model_config.model_name = type(detector).__name__
     return config, _accelerator, _devices
+
+
+def _write_auto_batch_record(output_dir: str | os.PathLike[str], result: Any) -> None:
+    """Write what the auto-batch probe chose and the peak memory it saw to ``auto_batch.json`` in ``output_dir``."""
+    if output_dir is None or not is_main_process() or not hasattr(result, "as_dict"):
+        return
+    try:
+        os.makedirs(output_dir, exist_ok=True)
+        with open(os.path.join(output_dir, "auto_batch.json"), "w") as handle:
+            json.dump(result.as_dict(), handle, indent=2, default=str)
+    except (OSError, AttributeError) as exc:
+        logger.warning("Could not write auto_batch.json to %s: %s", output_dir, exc)
 
 
 class RFDETR:
@@ -738,6 +759,14 @@ class RFDETR:
                 _mc_fields = _mc_legacy
 
         saved_model_config = ckpt.get("model_config")
+        if not isinstance(saved_model_config, dict):
+            logger.warning(
+                "Checkpoint %s has no 'model_config' entry (for example it was stripped by an older version). The "
+                "model is rebuilt with the default architecture of its class, including the default resolution, which "
+                "may differ from the one it was trained at. Pass the architecture fields (such as resolution=) "
+                "explicitly if they were changed.",
+                path,
+            )
         if isinstance(saved_model_config, dict):
             for key, value in saved_model_config.items():
                 if key == "pretrain_weights":
@@ -1063,7 +1092,9 @@ class RFDETR:
         if _devices is not None:
             trainer_kwargs["devices"] = _devices
         trainer = build_trainer(config, self.model_config, **trainer_kwargs)
-        trainer.fit(module, datamodule, ckpt_path=config.resume or None)
+        _guard_batch_size = config.batch_size if isinstance(config.batch_size, int) else None
+        with oom_guard(batch_size=_guard_batch_size, output_dir=config.output_dir):
+            trainer.fit(module, datamodule, ckpt_path=config.resume or None)
 
         # Sync the trained weights back so predict() / export() see the updated model.
         self.model.model = module.model

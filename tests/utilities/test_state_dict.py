@@ -505,3 +505,33 @@ class TestStripCheckpoint:
         strip_checkpoint(ckpt_path, extra_metadata={"rfdetr_version": "override"})
         result = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         assert result["rfdetr_version"] == "override"
+
+
+class TestStripCheckpointKeepsModelConfig:
+    """strip_checkpoint must keep the architecture so from_checkpoint rebuilds the trained model."""
+
+    def test_strip_preserves_model_config_and_type(self, tmp_path) -> None:
+        """model_config and model_config_type survive stripping."""
+        ckpt_path = Path(tmp_path) / "ckpt.pth"
+        model_config = {"resolution": 896, "num_classes": 3}
+        torch.save(
+            {
+                "model": {"w": torch.tensor(1.0)},
+                "args": {"lr": 1e-4},
+                "model_config": model_config,
+                "model_config_type": "RFDETRMediumConfig",
+                "optimizer_states": [1],
+            },
+            ckpt_path,
+        )
+        strip_checkpoint(ckpt_path)
+        result = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        assert result["model_config"] == model_config
+        assert result["model_config_type"] == "RFDETRMediumConfig"
+
+    def test_strip_does_not_invent_model_config(self, tmp_path) -> None:
+        """A checkpoint without model_config stays without it."""
+        ckpt_path = Path(tmp_path) / "ckpt.pth"
+        torch.save({"model": {}, "args": {}}, ckpt_path)
+        strip_checkpoint(ckpt_path)
+        assert "model_config" not in torch.load(ckpt_path, map_location="cpu", weights_only=False)

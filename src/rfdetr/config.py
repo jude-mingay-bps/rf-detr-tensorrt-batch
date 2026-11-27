@@ -1060,6 +1060,13 @@ class TrainConfig(BaseConfig):
     resume: PathLikeStr | None = None
     ema_decay: float = 0.993
     ema_tau: int = 100
+    # Optional EMA settings in epochs. When set they override ema_decay / ema_tau, resolved at train start from the real
+    # number of EMA updates per epoch U (optimizer steps per epoch / ema_update_interval), so they stay correct when the
+    # batch size, gradient accumulation or auto-batch probe changes the step count:
+    #   decay = 1 - 1 / (ema_horizon_epochs * U)   (averaging window of ema_horizon_epochs epochs)
+    #   tau   = ema_tau_epochs * U
+    ema_horizon_epochs: float | None = None
+    ema_tau_epochs: float | None = None
     lr_drop: int = 100
     checkpoint_interval: int = Field(default=10, ge=1)
     skip_best_epochs: int = Field(default=0, ge=0)
@@ -1119,7 +1126,9 @@ class TrainConfig(BaseConfig):
     # the default, so this no-op flag remains through the 0.3-cycle deprecation window; setting it emits a
     # FutureWarning. It still requires use_ema=True and contradicts eval_base_model=True.
     eval_ema_only: bool = False
-    num_workers: int = 2
+    # ``"auto"`` picks workers from the CPU count and the shared-memory budget (see
+    # rfdetr.training.throughput.recommend_dataloader_settings); an integer is used as given.
+    num_workers: int | Literal["auto"] = 2
     weight_decay: float = 1e-4
     amp_dtype: Literal["auto", "bf16", "fp16"] = Field(
         default="auto",
@@ -1305,6 +1314,39 @@ class TrainConfig(BaseConfig):
     persistent_workers: bool | None = None
     prefetch_factor: int | None = None
     pack_targets: bool = True
+    # --- Throughput (see rfdetr.training.throughput and rfdetr.training.benchmark) ---
+    # Auto-batch probe fills the GPU until the measured peak reserved memory is this fraction of total device
+    # memory (EMA, optimizer state and allocator fragmentation included in the measurement), instead of scaling the
+    # largest batch that merely fits by fixed margins. None restores the older fixed-margin behaviour
+    # (safety margin 0.9 and ``auto_batch_ema_headroom``). Only used when batch_size="auto".
+    auto_batch_memory_fraction: float | None = 0.88
+    # With batch_size="auto" and eval_batch_size=None, size the evaluation batch from measured free GPU memory (a
+    # forward-only probe at the largest evaluation shape, at most ``auto_batch_memory_fraction`` of the device)
+    # instead of
+    # reusing the training batch size. Evaluation runs under no_grad, so a larger batch only changes the speed.
+    auto_eval_batch_size: bool = True
+    # Default off: autotune the fastest cuDNN convolution algorithm per input shape. It changes only which kernel runs,
+    # but every new shape is autotuned once (a pause) and the tuning may temporarily need large workspaces.
+    cudnn_benchmark: bool = False
+    # Default off: keep the model and the input in channels-last memory format. The result differs from the default
+    # only by floating-point noise from different convolution kernels.
+    channels_last: bool = False
+    # Default off: allow ModelConfig.compile together with multi_scale. Without it, compile is disabled whenever
+    # multi_scale is on because every new input shape would recompile.
+    compile_with_multi_scale: bool = False
+    # torch.compile ``dynamic`` argument used by the model compile: True builds shape-generic kernels (one graph for
+    # all shapes); False specialises per shape (faster kernels, one compile per shape, the recompile limit is raised
+    # to fit); None lets torch decide after the first recompile.
+    compile_dynamic: bool | None = True
+    # torch.compile ``mode`` (None, "default", "max-autotune-no-cudagraphs"); "reduce-overhead" and "max-autotune"
+    # use CUDA graphs, which are unsuitable for variable shapes and are rejected.
+    compile_mode: Literal["default", "max-autotune-no-cudagraphs"] | None = None
+    # Default off: compute the matcher and all losses in float32 while the network runs in bf16 autocast. Boxes are
+    # about 12 px in a 896 px image, close to bf16 resolution, so rounding in the cost and loss can matter.
+    float32_loss: bool = False
+    # Default off: no weight decay on normalisation weights, biases and position embeddings in the decoder and the
+    # other non-backbone parameters (the backbone already excludes them). Changes the regularisation, so results move.
+    exclude_norm_bias_from_weight_decay: bool = False
 
     @field_validator("batch_size", mode="after")
     @classmethod
@@ -1334,6 +1376,14 @@ class TrainConfig(BaseConfig):
             raise ValueError(
                 "grad_accum_steps, auto_batch_target_effective, and auto_batch_max_targets_per_image must be >= 1."
             )
+        return v
+
+    @field_validator("ema_horizon_epochs", "ema_tau_epochs", mode="after")
+    @classmethod
+    def validate_ema_epochs(cls, v: float | None) -> float | None:
+        """Validate the EMA epoch settings are positive when given."""
+        if v is not None and not v > 0:
+            raise ValueError("ema_horizon_epochs and ema_tau_epochs must be > 0 when set.")
         return v
 
     @field_validator("auto_batch_ema_headroom", mode="after")
