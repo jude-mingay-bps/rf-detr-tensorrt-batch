@@ -1185,7 +1185,8 @@ class TrainConfig(BaseConfig):
     # divisible by ``patch_size * num_windows`` (checked against the model config when the data module is built).
     canvas_shapes: list[tuple[int, int]] | None = None
     # Names of top-level ``aug_config`` entries to switch off for the last ``aug_off_last_epochs`` epochs so the end of
-    # training sees the clean distribution. Default: never (Albumentations backend, CPU).
+    # training sees the clean distribution. Default: never (Albumentations backend, CPU). Names that match no entry
+    # stop the run at fit start, and so does a switch the DataLoader workers do not share.
     aug_off_names: list[str] = []
     aug_off_last_epochs: int = 0
     augmentation_backend: AugmentationBackend | Literal["cpu", "auto"] = "cpu"

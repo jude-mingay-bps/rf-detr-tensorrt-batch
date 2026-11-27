@@ -31,6 +31,7 @@ import torch
 from numpy.typing import NDArray
 from PIL import Image
 from torch import Tensor
+from torch.utils.data import get_worker_info
 from torchvision.transforms import Normalize as _TVNormalize
 
 from rfdetr.datasets._aug_utils import (
@@ -106,49 +107,53 @@ class Normalize:
 # Geometric transforms that affect bounding boxes
 # These transforms modify spatial coordinates, so bounding boxes must be transformed accordingly.
 # For custom geometric transforms, add the class name to this set.
-GEOMETRIC_TRANSFORMS = {
-    # Flips and transpositions not covered by HFLIP_TRANSFORM_NAMES
-    "VerticalFlip",
-    "Transpose",
-    # Rotations and affine transforms
-    "Rotate",
-    "RandomRotate90",
-    "Affine",
-    "ShiftScaleRotate",
-    "SafeRotate",
-    # Crops
-    "RandomCrop",
-    "RandomSizedCrop",
-    "CenterCrop",
-    "Crop",
-    "CropNonEmptyMaskIfExists",
-    "RandomCropNearBBox",
-    "RandomCropFromBorders",
-    "RandomSizedBBoxSafeCrop",
-    "BBoxSafeRandomCrop",
-    "AtLeastOneBBoxRandomCrop",
-    "RandomResizedCrop",
-    "CropAndPad",
-    # Perspective and distortions
-    "Perspective",
-    "ElasticTransform",
-    "GridDistortion",
-    "GridElasticDeform",
-    "OpticalDistortion",
-    "PiecewiseAffine",
-    "ThinPlateSpline",
-    "RandomGridShuffle",
-    # Resize operations
-    "Resize",
-    "SmallestMaxSize",
-    "LongestMaxSize",
-    "CappedLongestMaxSize",
-    "RandomScale",
-    "Downscale",
-    # Padding and symmetry
-    "PadIfNeeded",
-    "Pad",
-} | HFLIP_TRANSFORM_NAMES | OBJECT_AUG_NAMES  # object-aware transforms edit the boxes (see object_aug.py)
+GEOMETRIC_TRANSFORMS = (
+    {
+        # Flips and transpositions not covered by HFLIP_TRANSFORM_NAMES
+        "VerticalFlip",
+        "Transpose",
+        # Rotations and affine transforms
+        "Rotate",
+        "RandomRotate90",
+        "Affine",
+        "ShiftScaleRotate",
+        "SafeRotate",
+        # Crops
+        "RandomCrop",
+        "RandomSizedCrop",
+        "CenterCrop",
+        "Crop",
+        "CropNonEmptyMaskIfExists",
+        "RandomCropNearBBox",
+        "RandomCropFromBorders",
+        "RandomSizedBBoxSafeCrop",
+        "BBoxSafeRandomCrop",
+        "AtLeastOneBBoxRandomCrop",
+        "RandomResizedCrop",
+        "CropAndPad",
+        # Perspective and distortions
+        "Perspective",
+        "ElasticTransform",
+        "GridDistortion",
+        "GridElasticDeform",
+        "OpticalDistortion",
+        "PiecewiseAffine",
+        "ThinPlateSpline",
+        "RandomGridShuffle",
+        # Resize operations
+        "Resize",
+        "SmallestMaxSize",
+        "LongestMaxSize",
+        "CappedLongestMaxSize",
+        "RandomScale",
+        "Downscale",
+        # Padding and symmetry
+        "PadIfNeeded",
+        "Pad",
+    }
+    | HFLIP_TRANSFORM_NAMES
+    | OBJECT_AUG_NAMES
+)  # object-aware transforms edit the boxes (see object_aug.py)
 
 # Pseudo-entry in an ``aug_config`` that configures the box filter of every wrapper built from that config.
 BBOX_PARAMS_ENTRY = "BboxParams"
@@ -403,6 +408,44 @@ def _normalize_albu_params(name: str, params: dict[str, Any], aug_cls: type) -> 
     return normalized_params
 
 
+# Rows of a switched wrapper's call counters: the main process, then one per DataLoader worker id. Worker ids past the
+# last row share it.
+_SWITCH_COUNT_ROWS = 257
+
+
+def _shared_zeros(shape: tuple[int, ...], dtype: torch.dtype) -> Tensor:
+    """Return a zero tensor in shared memory, which processes started later map instead of copying.
+
+    Examples:
+        >>> _shared_zeros((2, 2), torch.int64).is_shared()
+        True
+    """
+    tensor = torch.zeros(shape, dtype=dtype)
+    tensor.share_memory_()
+    return tensor
+
+
+def find_wrappers(transform: Any, names: set[str]) -> list[AlbumentationsWrapper]:
+    """Return the :class:`AlbumentationsWrapper` objects of a transform pipeline whose config name is in ``names``.
+
+    Args:
+        transform: A pipeline object with a ``transforms`` list (or any object; unknown objects yield nothing).
+        names: Wanted ``aug_config`` entry names.
+
+    Returns:
+        Matching wrappers in pipeline order.
+
+    Examples:
+        >>> find_wrappers(object(), {"ZoomOut"})
+        []
+    """
+    found: list[AlbumentationsWrapper] = []
+    for step in getattr(transform, "transforms", None) or []:
+        if isinstance(step, AlbumentationsWrapper) and step.config_name in names:
+            found.append(step)
+    return found
+
+
 class AlbumentationsWrapper:
     """Wrapper to apply Albumentations transforms to (image, target) tuples.
 
@@ -466,6 +509,7 @@ class AlbumentationsWrapper:
         # switch that turns the wrapper into a pass-through; see enable_switch / set_active.
         self.config_name: str | None = None
         self._off_switch: Tensor | None = None
+        self._switch_counts: Tensor | None = None
         self._keypoint_flip_pairs = list(keypoint_flip_pairs or [])
 
         if self._is_geometric:
@@ -498,13 +542,42 @@ class AlbumentationsWrapper:
             self.transform = alb.Compose([transform])
 
     def enable_switch(self) -> None:
-        """Allocate the shared-memory switch used by :meth:`set_active`.
+        """Allocate the shared-memory switch used by :meth:`set_active`, and the call counters beside it.
 
-        Call before DataLoader workers start: the one-byte tensor lives in shared memory, so a later
-        :meth:`set_active` in the main process is seen by forked, spawned and persistent workers alike.
+        Both tensors live in shared memory, so a later :meth:`set_active` in the main process is seen by forked, spawned
+        and persistent workers alike, and the calls those workers make are counted where the main process can read them
+        (:meth:`switch_counts`).
+
+        A worker only shares a switch that existed when the worker started, so call this when the dataset is built,
+        before any DataLoader over it exists. Lightning starts the workers as soon as it loads the training dataloader,
+        and ``configure_optimizers`` triggers that through ``trainer.estimated_stepping_batches``, which is before every
+        callback's ``on_fit_start``.
         """
         if self._off_switch is None:
-            self._off_switch = torch.zeros(1, dtype=torch.uint8).share_memory_()
+            self._off_switch = _shared_zeros((1,), torch.uint8)
+            self._switch_counts = _shared_zeros((_SWITCH_COUNT_ROWS, 2), torch.int64)
+
+    @property
+    def has_switch(self) -> bool:
+        """Whether :meth:`enable_switch` has been called."""
+        return self._off_switch is not None
+
+    @property
+    def is_active(self) -> bool:
+        """Whether calls apply the transform now (always true without a switch)."""
+        return self._off_switch is None or int(self._off_switch[0]) == 0
+
+    def switch_counts(self) -> tuple[int, int]:
+        """Calls counted since :meth:`enable_switch`, over every process that shares the switch.
+
+        Returns:
+            ``(applied, passed_through)``: calls made while the wrapper was on and while it was off. A call that was
+            on is counted as applied whatever the transform's own probability then did. ``(0, 0)`` without a switch.
+        """
+        if self._switch_counts is None:
+            return (0, 0)
+        totals = self._switch_counts.sum(dim=0)
+        return (int(totals[0]), int(totals[1]))
 
     def set_active(self, active: bool) -> None:
         """Turn the wrapper on or off (off: images and targets pass through untouched).
@@ -917,8 +990,14 @@ class AlbumentationsWrapper:
             >>> target = {"boxes": torch.tensor([[10, 20, 90, 80]]), "labels": torch.tensor([1])}
             >>> aug_image, aug_target = wrapper(image, target)
         """
-        if self._off_switch is not None and self._off_switch[0] == 1:
-            return image, target
+        if self._off_switch is not None and self._switch_counts is not None:
+            off = int(self._off_switch[0]) == 1
+            # One row per process, so two workers never write the same cell.
+            worker = get_worker_info()
+            row = 0 if worker is None else min(worker.id + 1, _SWITCH_COUNT_ROWS - 1)
+            self._switch_counts[row, int(off)] += 1
+            if off:
+                return image, target
 
         # === Inference mode: no ground-truth annotations ===
         if target is None:

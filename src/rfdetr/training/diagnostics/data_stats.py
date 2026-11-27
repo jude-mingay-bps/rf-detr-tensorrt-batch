@@ -119,4 +119,10 @@ def flatten_scalars(summary: Mapping[str, Any], prefix: str = "data_diag") -> di
                 out[f"{prefix}/{key}/{name}"] = float(c[key])
         if c["short_side_percentiles"] is not None:
             out[f"{prefix}/short_side_p50/{name}"] = c["short_side_percentiles"]["p50"]
+    switch = summary.get("aug_switch")
+    if switch is not None:
+        out[f"{prefix}/aug_switch_off"] = float(bool(switch["off"]))
+        for name, counts in switch["entries"].items():
+            out[f"{prefix}/aug_switch_applied/{name}"] = float(counts["applied"])
+            out[f"{prefix}/aug_switch_passed_through/{name}"] = float(counts["passed_through"])
     return out

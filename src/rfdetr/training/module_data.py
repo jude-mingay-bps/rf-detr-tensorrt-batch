@@ -21,6 +21,7 @@ from rfdetr.config import AugmentationBackend, ModelConfig, TrainConfig
 from rfdetr.datasets import build_dataset
 from rfdetr.datasets.aug_configs import AUG_CONFIG
 from rfdetr.datasets.canvas import CanvasBatchSampler, dataset_image_sizes, route_canvas, validate_canvas_config
+from rfdetr.datasets.transforms import find_wrappers
 from rfdetr.datasets.yolo import YoloSplitUnavailableError
 from rfdetr.training.throughput import (
     collated_batch_shape,
@@ -323,6 +324,7 @@ class RFDETRDataModule(LightningDataModule):
                 )
             if self._dataset_train is None:
                 self._dataset_train = build_dataset("train", ns, resolution)
+            self._enable_aug_switches()
             if self._dataset_val is None:
                 self._dataset_val = build_dataset("val", ns, resolution)
             # Build Kornia pipeline (once); use _kornia_setup_done so fallback paths
@@ -340,6 +342,20 @@ class RFDETRDataModule(LightningDataModule):
         elif stage == "predict":
             if self._dataset_val is None:
                 self._dataset_val = build_dataset("val", ns, resolution)
+
+    def _enable_aug_switches(self) -> None:
+        """Allocate the off-switches of the ``aug_off_names`` entries of the training pipeline.
+
+        It has to happen here, when the dataset is built and before any DataLoader over it exists: a worker process only
+        shares a switch that existed when the worker started. Lightning loads the training dataloader and starts its
+        workers while ``configure_optimizers`` reads ``trainer.estimated_stepping_batches``, which is before
+        ``AugOffLastEpochsCallback.on_fit_start``; a switch allocated there never reached the persistent workers.
+        """
+        tc = self.train_config
+        if not tc.aug_off_names or tc.aug_off_last_epochs <= 0:
+            return
+        for wrapper in find_wrappers(getattr(self._dataset_train, "_transforms", None), set(tc.aug_off_names)):
+            wrapper.enable_switch()
 
     def _build_test_dataset(self, ns: Any, resolution: int) -> torch.utils.data.Dataset[Any]:
         """Build the dataset backing ``setup("test")``, preferring a real test split.

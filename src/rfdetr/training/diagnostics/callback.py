@@ -53,6 +53,21 @@ class _Store:
         self.loss_n: dict[str, int] = {t: 0 for t in TRACKS}
 
 
+def _aug_switch_summary(trainer: Any) -> dict[str, Any] | None:
+    """The epoch's switched-augmentation call counts, from the callback that owns the switch (``None`` without one).
+
+    Examples:
+        >>> from types import SimpleNamespace
+        >>> _aug_switch_summary(SimpleNamespace(callbacks=[]))
+    """
+    for callback in getattr(trainer, "callbacks", None) or []:
+        summary = getattr(callback, "aug_switch_summary", None)
+        if callable(summary):
+            result = summary()
+            return result if isinstance(result, dict) else None
+    return None
+
+
 class DiagnosticsCallback(Callback):
     """Per-epoch diagnostics (see the module docstring and :class:`~rfdetr.diagnostics_config.DiagnosticsConfig`).
 
@@ -484,6 +499,9 @@ class DiagnosticsCallback(Callback):
             scalars.update(self._training_scalars(summary))
         if cfg.data_stats:
             data = self._data.summary(self._class_names())
+            switch = _aug_switch_summary(trainer)
+            if switch is not None:
+                data["aug_switch"] = switch
             rec["data"] = data
             scalars.update(data_stats_mod.flatten_scalars(data))
         if cfg.performance:

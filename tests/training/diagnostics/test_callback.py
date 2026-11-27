@@ -181,6 +181,28 @@ def test_epoch_writes_jsonl_dumps_metadata_and_scalars(tmp_path) -> None:
     assert "perf_diag/images_per_s" in h.logged and "data_diag/boxes_seen/cone" in h.logged
 
 
+def test_aug_switch_counts_are_recorded_when_a_callback_reports_them(tmp_path) -> None:
+    h = _Harness(tmp_path)
+    summary = {"off": True, "entries": {"ZoomOut": {"applied": 0, "passed_through": 4}}}
+    h.trainer.callbacks.append(SimpleNamespace(aug_switch_summary=lambda: summary))
+    h.run_epoch(0)
+
+    rec = read_epoch_records(tmp_path / "epoch_diagnostics.jsonl")[0]
+    assert rec["data"]["aug_switch"] == summary
+    assert h.logged["data_diag/aug_switch_off"] == 1.0
+    assert h.logged["data_diag/aug_switch_applied/ZoomOut"] == 0.0
+    assert h.logged["data_diag/aug_switch_passed_through/ZoomOut"] == 4.0
+
+
+def test_no_aug_switch_block_without_such_a_callback(tmp_path) -> None:
+    h = _Harness(tmp_path)
+    h.run_epoch(0)
+
+    rec = read_epoch_records(tmp_path / "epoch_diagnostics.jsonl")[0]
+    assert "aug_switch" not in rec["data"]
+    assert not [key for key in h.logged if "aug_switch" in key]
+
+
 def test_resumed_run_appends_records_and_keeps_the_original_metadata(tmp_path) -> None:
     _Harness(tmp_path).run_epoch(0)
     first_meta = (tmp_path / "run_metadata.json").read_text()
