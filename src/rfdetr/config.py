@@ -1173,6 +1173,10 @@ class TrainConfig(BaseConfig):
     # Rectangular ("canvas") training: (height, width) pairs. ``None`` keeps square training. Every side must be
     # divisible by ``patch_size * num_windows`` (checked against the model config when the data module is built).
     canvas_shapes: list[tuple[int, int]] | None = None
+    # Names of top-level ``aug_config`` entries to switch off for the last ``aug_off_last_epochs`` epochs so the end of
+    # training sees the clean distribution. Default: never (Albumentations backend, CPU).
+    aug_off_names: list[str] = []
+    aug_off_last_epochs: int = 0
     augmentation_backend: AugmentationBackend | Literal["cpu", "auto"] = "cpu"
     save_dataset_grids: bool = False
 

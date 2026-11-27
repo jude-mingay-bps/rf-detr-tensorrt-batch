@@ -462,6 +462,10 @@ class AlbumentationsWrapper:
 
         # Auto-detect if transform is geometric (recursively for containers)
         self._is_geometric = _is_geometric_transform(transform)
+        # Name of the aug_config entry this wrapper was built from (set by from_config) and an optional shared-memory
+        # switch that turns the wrapper into a pass-through; see enable_switch / set_active.
+        self.config_name: str | None = None
+        self._off_switch: Tensor | None = None
         self._keypoint_flip_pairs = list(keypoint_flip_pairs or [])
 
         if self._is_geometric:
@@ -492,6 +496,28 @@ class AlbumentationsWrapper:
             # Wrap non-geometric transform without bbox handling
             # Simpler composition since boxes don't need transformation
             self.transform = alb.Compose([transform])
+
+    def enable_switch(self) -> None:
+        """Allocate the shared-memory switch used by :meth:`set_active`.
+
+        Call before DataLoader workers start: the one-byte tensor lives in shared memory, so a later
+        :meth:`set_active` in the main process is seen by forked, spawned and persistent workers alike.
+        """
+        if self._off_switch is None:
+            self._off_switch = torch.zeros(1, dtype=torch.uint8).share_memory_()
+
+    def set_active(self, active: bool) -> None:
+        """Turn the wrapper on or off (off: images and targets pass through untouched).
+
+        Args:
+            active: ``False`` makes ``__call__`` a pass-through.
+
+        Raises:
+            RuntimeError: If :meth:`enable_switch` was not called first.
+        """
+        if self._off_switch is None:
+            raise RuntimeError("call enable_switch() before set_active()")
+        self._off_switch[0] = 0 if active else 1
 
     def __repr__(self) -> str:
         """Return a readable string representation of the wrapper.
@@ -891,6 +917,9 @@ class AlbumentationsWrapper:
             >>> target = {"boxes": torch.tensor([[10, 20, 90, 80]]), "labels": torch.tensor([1])}
             >>> aug_image, aug_target = wrapper(image, target)
         """
+        if self._off_switch is not None and self._off_switch[0] == 1:
+            return image, target
+
         # === Inference mode: no ground-truth annotations ===
         if target is None:
             image_np = np.array(image)
@@ -1087,10 +1116,11 @@ class AlbumentationsWrapper:
 
             try:
                 transform = _build_albu_transform(aug_name, params)
-                transforms.append(AlbumentationsWrapper(
-                        transform, keypoint_flip_pairs=keypoint_flip_pairs, min_visibility=min_visibility
-                    )
+                wrapper = AlbumentationsWrapper(
+                    transform, keypoint_flip_pairs=keypoint_flip_pairs, min_visibility=min_visibility
                 )
+                wrapper.config_name = aug_name
+                transforms.append(wrapper)
             except Exception as e:
                 if strict:
                     raise RuntimeError(f"Failed to build required transform {aug_name!r}: {e}") from e

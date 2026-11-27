@@ -36,6 +36,7 @@ from rfdetr.training.callbacks import (
     RFDETREarlyStopping,
     RFDETREMACallback,
 )
+from rfdetr.training.callbacks.aug_schedule import AugOffLastEpochsCallback
 from rfdetr.training.callbacks.coco_eval import COCOEvalCallback
 from rfdetr.training.epoch_wandb_logger import EpochWandbLogger
 from rfdetr.utilities.logger import get_logger
@@ -290,6 +291,10 @@ def _append_training_callbacks(
                 update_interval_steps=tc.ema_update_interval,
             )
         )
+
+    # Switch chosen augmentations off for the last epochs (default: never).
+    if tc.aug_off_names and tc.aug_off_last_epochs > 0:
+        callbacks.append(AugOffLastEpochsCallback(tc.aug_off_names, tc.aug_off_last_epochs))
 
     # Drop-path / dropout scheduling (vit_encoder_num_layers defaults to 12).
     if tc.drop_path > 0.0:
